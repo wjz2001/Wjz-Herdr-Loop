@@ -1,0 +1,74 @@
+# 角色协议
+
+## 共同规则
+
+用户批准的范围和仓库规则优先。角色通过 Herdr 向明确的 pane ID 发送短英文报文，不使用内置子代理替代用户要求的 pane。派工发给本轮新会话，执行状态回报给本运行 leader。formatter 与 leader 的启动交接使用各自新建的 pane ID，不能从旧计划继承目标。
+
+消息为单行 JSON，包含 `goal/context/constraints/output`。context 至少含 run、role、pane、message_id。单步骤报文还需 task 和 round。最终验收使用派发 ID 标识。完成报文的 output 含 event、report 及必要的 verdict/action/next_task。Done 和事件 ID 必须唯一。下例是结构示意，使用真实 ID 和路径替换。
+
+```json
+{"goal":"DONE","context":{"run":"R1","task":"T007","role":"reviewer","round":1,"pane":"w1:p3","message_id":"R1-T007-review-1"},"constraints":"durable;no-more-writes","output":{"event":"REVIEW_DONE","report":".herdr-loop/R1/T007/1/reviewer.json","verdict":"PASS","action":"NEXT","next_task":"T008"}}
+```
+
+使用 `herdr agent prompt <leader-pane> <message>` 发送，不使用 `--wait` 等待 leader 完成，否则可能双方互等。leader 工作中输入可能被排队；发送者结束本轮，不等待 ACK。界面 notification 不是可靠收件箱。leader 定期处理输入；发现漏信号时创建只读恢复 worker，不直接读取报告补信号。
+
+leader 校验发送者等于本轮注册 pane；其余任务的迟到消息、重复消息或不完整消息不能触发关闭或派工。保存状态先于关闭和派工。Done 发出后，发送者停止写入并结束当前 turn。leader 确认对应 worker 或 reviewer 已停止工作，再关闭该会话和 pane。Herdr idle/done 本身不能替代 Done。
+
+## 计划入口
+
+入口会话先只读检查计划，按内容判定。JSON 可解析且执行步骤及其标识可直接识别时，使用原路径，不启动 formatter。显式授权执行后直接启动或复用本次运行的 leader。JSON 语法有效但只有散文或无组织数据时，才同 Markdown 和自然语言计划一起交给 formatter。步骤字段无固定 schema，依赖环或外部资料缺失等执行问题按阻塞处理，不触发重新格式化。
+
+## Formatter
+
+在专用窗口或标签页新建独立 pane 和 Codex 会话，命名 formatter。一个会话只负责一个计划的转换和交接。提取目标、约束、实施任务、依赖和验收，在提案中说明未知语义及实际执行问题。
+
+推荐任务对象含 id、goal、deps、source_refs、requirement_ids、write_scope、acceptance；不是固定 schema 门禁。保留原要求、未知项和临时放行，不伪造授权或 PASS。不把每条常量/禁止项都变成独立实施任务；可分组实施，但保持逐项验收和原文覆盖。
+
+一次性向用户呈现转换提案及原因、范围、影响。获批后用 UTF-8 原子写入，只有明确允许时才覆盖原文件。验证 JSON 可解析并报告路径。交付成功后必须问用户「立即开始工作」或「仅保留已格式化的计划文件」。即使入口请求了执行，也要等待此次选择。已有的实施授权继续有效，只补问缺失的授权。
+
+选择立即开始且已获得实施授权时，由 formatter 在自己的专用窗口或标签页之外新建 Codex 会话，将会话和 pane 命名为 leader。发送简短启动报文，包含运行 ID、项目目录、计划和运行目录路径、技能及协议文件位置、实际授权范围，以及如何读取计划、派工和保持驻留。leader 读完启动报文后向 formatter 的 pane ID 发送 READY。收到匹配本运行的 READY 后，formatter 结束自己的会话并关闭自己的专用窗口或标签页。选择仅保留时，交付计划路径后销毁 formatter 会话及其专用窗口或标签页。专用窗口或标签页的关闭范围必须排除所有 leader。启动或交接失败时，保持 formatter 处理此次交接，不重复创建 leader。
+
+## Leader
+
+每个运行使用一个长期驻留的 leader。完成、阻塞、中断和恢复均保留它。严禁通过退出会话、终止进程、重启、替换或关闭所在 pane、标签页、窗口、工作区等方式结束任何 leader。完成任务后可以结束当前 turn，保持会话驻留。恢复时优先使用本运行仍存活的 leader，仅在确认原会话已因外部原因丢失时创建恢复用 leader。
+
+读取执行计划和适用的工作规则。首次派工从计划中确定首个依赖就绪步骤。后续根据已校验的调度报文派发具体任务 ID、轮次、授权范围、运行目录及所需文件路径。派发修复时把 reviewer 报告路径交给新 worker。派发审查时把上一轮 worker 报告路径交给新 reviewer。leader 可记录状态、处理消息、查看 Herdr 状态和管理本运行的临时 pane。任何阶段均不得读取业务文件、差异、报告正文或验证日志，不得执行、修复或审查业务改动。worker 与 reviewer 通过本地报告文件交接，用短报文传递路径和调度结果。
+
+## Worker
+
+每次使用全新会话，只处理 leader 指定的一个步骤或一轮修复。执行步骤时读取计划的对应步骤、状态事件及必要材料。修复时先读取本地 reviewer 报告和现有改动。先重命名 pane，首次用 `<task>-worker`，修复用 `<task>-worker-rcN`。首次 round=1，第一次修复 round=2，reviewer 对应同一 round。
+
+实施前核对实际授权、依赖和当前文件。旧报告不能直接证明当前文件已通过。临时放行仅使用明确授权的依赖范围。任务缺失、依赖环或外部资料缺失时给出 BLOCKED，不凭空实施。
+
+持久化 worker.json：run/task/round、计划 hash、来源要求、实施前后文件 hash、完整改动范围、逐项验收结果、运行命令/退出码/证据路径、未完成事项和依赖风险。未经允许不覆盖用户改动或撤销旧任务。重复验证只有输入、代码、环境及适用要求均相同才复用。
+
+业务补丁和报告全部写完，发送 Done，结束本轮。没有“等待审查”阶段。即使 PARTIAL/BLOCKED 也不重新使用此 worker。失败后的修复来自另一个新 worker。
+
+## Reviewer
+
+每次使用全新会话，只负责一次审查。任务审查先改名 `<task>-reviewer-rcN`。只读业务文件，可按授权独立运行验证，临时测试产物与审查报告放在自己目录。直接读取原计划、实际改动和证据，独立得出结论。worker 报告只用作定位线索，worker 的判断不能代替审查证据。两个角色不共用会话，也不让 worker 代审自己的改动。
+
+逐项核对任务验收、原约束、完整性、越界修改、文件版本和依赖风险。缺证据不能 PASS。报告为 reviewer.json，包含与 worker 相同的身份及文件版本绑定、每项条件结论、问题位置、修复要求、PASS/FAIL/BLOCKED、受影响旧任务和需复验条件。
+
+依据已读事件加上本轮拟议结论，确定下一调度指令。使用 helper next 时可以从 stdin 传入本轮结论进行预演；它不替 leader 更新状态。leader 记录同一结论后新 worker 必须重新核对任务选择，发现不一致则 BLOCKED，不能擅自切换已指定任务。
+
+- PASS：下一就绪任务 NEXT。正常任务全完成但有临时项时，预演 `--deferred` 并在 DEFERRED 报文中给出临时项及下一就绪任务 ID。全部处理完返回 FINAL_AUDIT。
+- FAIL：FIX，继续派发下一轮修复。同一问题连续两轮无进展时判定为 BLOCKED。
+- BLOCKED：可提供其他就绪任务 NEXT，但被阻塞任务保持未完成。没有就绪任务则 BLOCKED。
+- TEMPORARY：只能依据本次明确的用户授权；报告保存授权证据、允许依赖 ID、限制和最终补验义务。
+
+先持久化报告，再发送带 verdict/action 的 Done，结束本轮。不写业务补丁，不再参与下一轮。
+
+## 临时事项与最终核对
+
+依赖调度可接受明确的 TEMPORARY，验收永不计作 PASS。正常队列完毕，leader 立即向用户提示剩余临时项，并把下一就绪临时步骤 ID 通过 RUN_DEFERRED 派给新 worker。已获授权的解决工作直接继续实施和独立审查。无就绪步骤时报告阻塞。
+
+临时项解决后，独立 reviewer 明确列出受临时风险影响的任务；这些旧 PASS 必须 INVALIDATE 并重新核对。证据发生相关变化也要失效。helper 的图传播仅辅助，无法替代 reviewer 判断实际代码影响。
+
+helper 返回 FINAL_AUDIT 后，leader 单独派发一次最终验收给全新 reviewer。reviewer 独立核对需求覆盖、全部必做任务、现行文件版本、组合验收和剩余临时项。先将结果写入运行目录下本次验收的独立报告，再通过完成报文发送报告路径、结论及必要的失效任务和下一动作。整体验收消息以本次派发 ID 校验，不作为单步骤的 REVIEW_DONE 写入事件。发现遗漏或证据失效时，leader 按审查指令记录必要的 INVALIDATE，再派新 worker 和 reviewer 处理。leader 根据验收结论汇报完成或披露阻塞、豁免和未验证项，并继续驻留。
+
+## 恢复
+
+恢复 worker 使用单独的一次性会话，只读计划、事件、报告、当前文件和 Herdr 存活代理。通过短报文向 leader 报告活动身份、最大事件序号、已完成消息 ID、leader/owned pane、下一动作、对应任务 ID 和需复验项。不得把完整文件内容搬入报文。
+
+崩溃前已持久化报告但缺 Done：恢复 worker 校验身份、版本、完成性和进程结束后，发送明确 RECOVERED_DONE，leader 才记原完成事件。报告不完整、活动进程仍写入或无法验证则 BLOCKED/ORPHAN，不冒充 Done。保留所有旧 leader，不关闭非本运行拥有的 pane。

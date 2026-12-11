@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Herdr Loop'
+  short_description: '在 Herdr 中执行合规计划，由常驻 leader 派工并安排独立审查'
+  default_prompt: '使用 $herdr-loop 按指定计划开始工作。合规计划直接执行，需要转换时在交付后询问是否开始。'

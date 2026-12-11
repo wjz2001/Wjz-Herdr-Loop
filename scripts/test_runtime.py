@@ -1,0 +1,124 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import runtime
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name) / 'R1'
+        self.plan = {'tasks': [['T1', [], 'work', 'check'], ['T2', ['T1'], 'work', 'check']]}
+        self.sequence = 0
+
+    def event(self, task, kind, round_number=1, **fields):
+        self.sequence += 1
+        event = dict(run='R1', event_id=f'event-{self.sequence}', seq=self.sequence,
+                     task=task, round=round_number, event=kind)
+        if kind in {'WORKER_DONE', 'REVIEW_DONE'}:
+            event['report'] = 'report.json'
+        event.update(fields)
+        return event
+
+    def complete(self, task, verdict='PASS', round_number=1, **fields):
+        for kind in ('START', 'WORKER_DONE', 'REVIEW_DONE'):
+            event = self.event(task, kind, round_number)
+            if kind == 'REVIEW_DONE':
+                event.update(verdict=verdict, **fields)
+            runtime.record(self.directory, event)
+
+    def test_leader_record_never_reads_files_and_duplicate_is_rejected(self):
+        event = self.event('T1', 'START')
+        with patch.object(Path, 'read_text', side_effect=AssertionError('Leader read')):
+            runtime.record(self.directory, event)
+            with self.assertRaises(FileExistsError):
+                runtime.record(self.directory, event)
+
+    def test_completion_requires_independent_review(self):
+        runtime.record(self.directory, self.event('T1', 'START'))
+        runtime.record(self.directory, self.event('T1', 'WORKER_DONE'))
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual(result['action'], 'RECOVER')
+        self.assertEqual(result['state']['status'], 'REVIEW_PENDING')
+        proposal = self.event('T1', 'REVIEW_DONE', verdict='PASS')
+        self.assertEqual(runtime.next_action(self.plan, self.directory, proposal)['task'], 'T2')
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'RECOVER')
+
+    def test_fail_uses_new_round(self):
+        self.complete('T1', 'FAIL')
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual((result['task'], result['round']), ('T1', 2))
+        self.complete('T1', round_number=2)
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T2')
+
+    def test_temporary_only_allows_scoped_dispatch_and_requires_resolution(self):
+        self.complete('T1', 'TEMPORARY', authorization='User approval', allowed_dependents=['T2'])
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T2')
+        self.complete('T2')
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'DEFERRED')
+        result = runtime.next_action(self.plan, self.directory, deferred=True)
+        self.assertEqual((result['task'], result['round']), ('T1', 2))
+        runtime.record(self.directory, self.event('T1', 'INVALIDATE'))
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T1')
+        self.complete('T1', round_number=2)
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T2')
+
+    def test_temporary_does_not_authorize_other_dependents(self):
+        self.complete('T1', 'TEMPORARY', authorization='User approval', allowed_dependents=['T3'])
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'BLOCKED')
+
+    def test_resolving_temporary_invalidates_inherited_pass(self):
+        self.complete('T1', 'TEMPORARY', authorization='User approval', allowed_dependents=['T2'])
+        self.complete('T2')
+        self.complete('T1', round_number=2)
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T2')
+
+    def test_json_rejects_nonstandard_numeric_constants(self):
+        path = self.directory / 'bad.json'
+        path.parent.mkdir(parents=True)
+        path.write_text('{"value": NaN}', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Invalid JSON constant'):
+            runtime.read_json(path)
+
+    def test_conflicting_sequence_is_rejected(self):
+        runtime.record(self.directory, self.event('T1', 'START'))
+        event = self.event('T1', 'WORKER_DONE')
+        event['seq'] = 1
+        runtime.record(self.directory, event)
+        with self.assertRaisesRegex(ValueError, 'Conflicting event seq'):
+            runtime.next_action(self.plan, self.directory)
+
+    def test_cycles_block_but_do_not_fail_json_syntax(self):
+        plan = {'tasks': [{'id': 'T1', 'deps': ['T2']}, {'id': 'T2', 'deps': ['T1']}]}
+        path = self.directory / 'plan.json'
+        runtime.persist(path, plan)
+        self.assertEqual(runtime.read_json(path), plan)
+        self.assertEqual(runtime.next_action(plan, self.directory)['action'], 'BLOCKED')
+
+    def test_final_audit_is_separate_from_pass(self):
+        self.complete('T1')
+        self.complete('T2')
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'FINAL_AUDIT')
+
+    def test_stale_completion_and_conflicting_sequence_are_rejected(self):
+        self.complete('T1', 'FAIL')
+        runtime.record(self.directory, self.event('T1', 'START', 2))
+        runtime.record(self.directory, self.event('T1', 'WORKER_DONE', 1))
+        with self.assertRaisesRegex(ValueError, 'Stale completion'):
+            runtime.next_action(self.plan, self.directory)
+
+    def test_atomic_persistence_preserves_existing_file(self):
+        path = self.directory / 'result.json'
+        runtime.persist(path, {'value': '中文'})
+        with self.assertRaises(FileExistsError):
+            runtime.persist(path, {'value': 'replacement'})
+        self.assertEqual(runtime.read_json(path), {'value': '中文'})
+        runtime.persist(path, {'value': 'approved'}, replace=True)
+        self.assertEqual(runtime.read_json(path), {'value': 'approved'})
+
+
+if __name__ == '__main__':
+    unittest.main()
