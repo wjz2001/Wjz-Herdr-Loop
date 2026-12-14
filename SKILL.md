@@ -26,7 +26,9 @@ Boundaries/setup
 
 Loop
 1. RUN_NEXT -> leader sends a specific plan step ID to a fresh worker. Worker verifies authorization and dependencies, renames and sends START before editing. Leader records START.
-2. Worker Done: validate run/task/round/sender/required fields, record WORKER_DONE, confirm writes ended and close worker. Dispatch a fresh reviewer with the plan step, worker report path and round for independent review.
+2. At START pre-register the single independent reviewer and arm the upload-failure handoff in [protocol](references/protocol.md#上传失败后的复核接管). For armed rounds use worker publish, leader release, reviewer wait and the same reviewer on recovery. For an unarmed legacy round, follow the existing dispatch below.
+
+   Unarmed Worker Done: validate run/task/round/sender/required fields, record WORKER_DONE, confirm writes ended and close worker. Dispatch a fresh reviewer with the plan step, worker report path and round for independent review.
 3. Reviewer Done: record REVIEW_DONE before close/dispatch. Close reviewer, then follow NEXT/FIX/DEFERRED/FINAL_AUDIT/BLOCKED. FIX -> fresh worker receives the same task ID and review report path, then checks and fixes the reported issues.
 4. After normal queue ends, immediately tell user provisional items; resolve through same loop. Only after all items handled enter FINAL_AUDIT.
 5. Missing messages/blocked/unknown/timeouts/exits != success. Check Herdr; optional fresh disposable read-only recovery worker verifies artifacts, sends instructions. Never close active agents without matching current-round valid Done; record abnormal agents ORPHAN; No concurrent old/new business writes.

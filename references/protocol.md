@@ -69,6 +69,14 @@ helper 返回 FINAL_AUDIT 后，leader 单独派发一次最终验收给全新 r
 
 ## 恢复
 
+### 上传失败后的复核接管
+
+任务进入 START 后，leader 为本轮预先分配唯一的独立 reviewer，核实它的 pane 与 Codex 会话 ID，并在自己的 Herdr pane 中运行 `python review_dispatch.py arm <run-dir> <task> <round> <leader-rollout.jsonl> <reviewer-pane> <reviewer-session>`。使用 scripts 目录中的脚本和真实绝对路径。START 必须登记实际 worker 的 pane 和 session_id。已有 WORKER_DONE 的运行可在确认没有已派发或正在执行的同轮复核后接入；已有 reviewer 时沿用原人。任何竞争注册都必须复用已有绑定，禁止发给第二个 reviewer。未接入的旧轮次沿用原流程。
+
+绑定成功后，立即把本轮计划、授权范围和等待指令发给已绑定的 reviewer，同时把绑定状态告知 worker。reviewer 在自己的 pane 执行 `python review_dispatch.py wait <run-dir> <task> <round>`。waiting 时原地续等。worker 完成所有业务写入并持久化最终报告后，将完整 WORKER_DONE 事件从 stdin 传给 `python review_dispatch.py publish <run-dir> <task> <round>`，保留原有事件字段，附带注册身份、报告路径与文件 SHA-256（内容摘要）。轮次的 WORKER_DONE 只由该 worker 发布，随后向 leader 发送原 Done 通知。遇到发布中断时以相同事件重试。
+
+正常情况下 leader 核对 Done 后执行 `python review_dispatch.py release <run-dir> <task> <round>`，在同一注册中放行复核。leader 不再次 record WORKER_DONE 或另派 reviewer。若 leader 最新回合因本机转发器上传请求体而明确返回 502/504，等待者从账本核对本轮 WORKER_DONE 和报告摘要后可自行接管。人工中断、正在执行、普通超时及旧轮次失败均不能触发。accepted 表示本会话取得复核任务，already_accepted 表示同一任务已登记，只核对并接续本会话尚未完成的工作。迟到的 release 复用同一收件记录。复核完成后的独立报告、Done、收尾与后续步骤仍由原协议处理。
+
 恢复 worker 使用单独的一次性会话，只读计划、事件、报告、当前文件和 Herdr 存活代理。通过短报文向 leader 报告活动身份、最大事件序号、已完成消息 ID、leader/owned pane、下一动作、对应任务 ID 和需复验项。不得把完整文件内容搬入报文。
 
 崩溃前已持久化报告但缺 Done：恢复 worker 校验身份、版本、完成性和进程结束后，发送明确 RECOVERED_DONE，leader 才记原完成事件。报告不完整、活动进程仍写入或无法验证则 BLOCKED/ORPHAN，不冒充 Done。保留所有旧 leader，不关闭非本运行拥有的 pane。
