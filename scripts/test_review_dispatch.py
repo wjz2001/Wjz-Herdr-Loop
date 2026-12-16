@@ -46,6 +46,41 @@ class DispatchTests(unittest.TestCase):
     def wait(self):
         return rd.receive(*self.args,0)['status']
 
+    def test_idle_wait_reads_unchanged_ledger_once(self):
+        with self.role('p3', 'reviewer'), patch.object(rd.time, 'sleep') as pause, \
+                patch.object(rd.time, 'monotonic', side_effect=[0, 0, 2, 4]), \
+                patch.object(runtime, 'load_events', wraps=runtime.load_events) as load:
+            self.assertEqual(rd.receive(*self.args, 4), {'status': 'waiting'})
+            self.assertEqual(pause.call_count, 2)
+            load.assert_called_once_with(self.run_dir)
+
+    def test_wait_detects_publication_and_release(self):
+        def finish_work(delay):
+            self.publish()
+            with self.role('p1', 'leader'):
+                rd.release(*self.args)
+
+        with self.role('p3', 'reviewer'), patch.object(rd.time, 'sleep', side_effect=finish_work) as pause:
+            result = rd.receive(*self.args, 4)
+            self.assertEqual(result['status'], 'accepted')
+            self.assertEqual(result['event_id'], self.done['event_id'])
+            pause.assert_called_once()
+
+    def test_checkpoint_is_reloaded_after_digest_check(self):
+        self.publish()
+        rd.release(*self.args)
+        verify = rd.verify_report
+
+        def move_checkpoint(directory, binding, event):
+            digest = verify(directory, binding, event)
+            runtime.record(directory, dict(event, event='REVIEW_DONE', seq=3, event_id='r', verdict='PASS'))
+            return digest
+
+        with self.role('p3', 'reviewer'), patch.object(rd, 'verify_report', side_effect=move_checkpoint):
+            with self.assertRaisesRegex(ValueError, 'moved'):
+                self.wait()
+        self.assertFalse((rd.location(*self.args) / 'inbox.json').exists())
+
     def test_normal_release_ack_loss_and_competing_delivery(self):
         self.publish()
         with self.role('p3','reviewer'): self.assertEqual(self.wait(),'waiting')

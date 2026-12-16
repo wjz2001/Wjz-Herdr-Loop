@@ -2,15 +2,19 @@
 
 ## 共同规则
 
-用户批准的范围和仓库规则优先。角色通过 Herdr 向明确的 pane ID 发送短英文报文，不使用内置子代理替代用户要求的 pane。派工发给本轮新会话，执行状态回报给本运行 leader。formatter 与 leader 的启动交接使用各自新建的 pane ID，不能从旧计划继承目标。
+用户批准范围和仓库规则优先。通过 Herdr 向本运行已核实的 pane ID 派工和回报，禁用内置子代理替代 pane。派工目标为新会话，状态回报 leader。formatter 与 leader 用各自新建的 ID 交接，禁止沿用旧计划中的目标。
 
-消息为单行 JSON，包含 `goal/context/constraints/output`。context 至少含 run、role、pane、message_id。单步骤报文还需 task 和 round。最终验收使用派发 ID 标识。完成报文的 output 含 event、report 及必要的 verdict/action/next_task。Done 和事件 ID 必须唯一。下例是结构示意，使用真实 ID 和路径替换。
+常规派工、READY、START、Done、BLOCKED 已获本运行内部通信授权。单独核验 HERDR_ENV 后，直接调用一次 `herdr agent prompt <pane-id> <message>`，参数用字面量，禁止前置表达式、脚本包装、逐条索权。通信授权仅限报文。Windows 权限错误见 Windows 节。
+
+仅发紧凑单行 JSON，必含 goal/context/constraints/output。值优先用英文枚举、ID、数值、路径，避免重复说明。context 必含 run、role、pane、message_id，单步骤另含 task、round，最终验收使用派发 ID。Done 和事件 ID 必须唯一。完成报文携带 event、report 及必要的 verdict/action/next_task。示例中的 ID 和路径按实际替换。
 
 ```json
 {"goal":"DONE","context":{"run":"R1","task":"T007","role":"reviewer","round":1,"pane":"w1:p3","message_id":"R1-T007-review-1"},"constraints":"durable;no-more-writes","output":{"event":"REVIEW_DONE","report":".herdr-loop/R1/T007/1/reviewer.json","verdict":"PASS","action":"NEXT","next_task":"T008"}}
 ```
 
-使用 `herdr agent prompt <leader-pane> <message>` 发送，不使用 `--wait` 等待 leader 完成，否则可能双方互等。leader 工作中输入可能被排队；发送者结束本轮，不等待 ACK。界面 notification 不是可靠收件箱。leader 定期处理输入；发现漏信号时创建只读恢复 worker，不直接读取报告补信号。
+发送时禁用 `--wait`，避免互等。leader 忙时输入可能排队，发送者无需等待 ACK。notification 不能代替收件，leader 定期处理输入，漏信号时派只读恢复 worker，禁止自行读取报告补信号。
+
+内部状态仅走报文，禁止向用户逐步复述。相同阻塞只报一次，用户追问时按需答复。worker/reviewer 报告按验收项 ID 或原文位置关联结论、证据路径及必要诊断，保留原始错误和必需字段，省略背景、过程和大段日志。授权、安全或证据缺口须及时上报。
 
 leader 校验发送者等于本轮注册 pane；其余任务的迟到消息、重复消息或不完整消息不能触发关闭或派工。保存状态先于关闭和派工。Done 发出后，发送者停止写入并结束当前 turn。leader 确认对应 worker 或 reviewer 已停止工作，再关闭该会话和 pane。Herdr idle/done 本身不能替代 Done。
 
@@ -32,11 +36,11 @@ leader 校验发送者等于本轮注册 pane；其余任务的迟到消息、�
 
 每个运行使用一个长期驻留的 leader。完成、阻塞、中断和恢复均保留它。严禁通过退出会话、终止进程、重启、替换或关闭所在 pane、标签页、窗口、工作区等方式结束任何 leader。完成任务后可以结束当前 turn，保持会话驻留。恢复时优先使用本运行仍存活的 leader，仅在确认原会话已因外部原因丢失时创建恢复用 leader。
 
-读取执行计划和适用的工作规则。首次派工从计划中确定首个依赖就绪步骤。后续根据已校验的调度报文派发具体任务 ID、轮次、授权范围、运行目录及所需文件路径。派发修复时把 reviewer 报告路径交给新 worker。派发审查时把上一轮 worker 报告路径交给新 reviewer。leader 可记录状态、处理消息、查看 Herdr 状态和管理本运行的临时 pane。任何阶段均不得读取业务文件、差异、报告正文或验证日志，不得执行、修复或审查业务改动。worker 与 reviewer 通过本地报告文件交接，用短报文传递路径和调度结果。
+首次读计划及适用规则，选择依赖就绪步骤。后续按已校验报文派发任务 ID、轮次、授权范围、运行目录和必要文件路径。修复附 reviewer 报告路径，审查附 worker 报告路径。保留调度、身份、去重、序号、授权、阻塞和关闭保护所需状态，复用已核对且有效的上下文。仅管理本运行临时 pane，可查看 Herdr 状态并记录事件。业务文件、差异、报告正文、日志、实施和审查均交给相应独立角色。
 
 ## Worker
 
-每次使用全新会话，只处理 leader 指定的一个步骤或一轮修复。执行步骤时读取计划的对应步骤、状态事件及必要材料。修复时先读取本地 reviewer 报告和现有改动。先重命名 pane，首次用 `<task>-worker`，修复用 `<task>-worker-rcN`。首次 round=1，第一次修复 round=2，reviewer 对应同一 round。
+每次使用全新会话，只处理 leader 指定的一个步骤或一轮修复。按任务 ID 读取原计划步骤、适用的全局约束及必要材料。用 `runtime.py next` 核对依赖和事件，按需追查相关原始记录。修复时先读取本地 reviewer 报告和现有改动。先重命名 pane，首次用 `<task>-worker`，修复用 `<task>-worker-rcN`。首次 round=1，第一次修复 round=2，reviewer 对应同一 round。
 
 实施前核对实际授权、依赖和当前文件。旧报告不能直接证明当前文件已通过。临时放行仅使用明确授权的依赖范围。任务缺失、依赖环或外部资料缺失时给出 BLOCKED，不凭空实施。
 
@@ -46,7 +50,7 @@ leader 校验发送者等于本轮注册 pane；其余任务的迟到消息、�
 
 ## Reviewer
 
-每次使用全新会话，只负责一次审查。任务审查先改名 `<task>-reviewer-rcN`。只读业务文件，可按授权独立运行验证，临时测试产物与审查报告放在自己目录。直接读取原计划、实际改动和证据，独立得出结论。worker 报告只用作定位线索，worker 的判断不能代替审查证据。两个角色不共用会话，也不让 worker 代审自己的改动。
+每次使用全新会话，只负责一次审查。任务审查先改名 `<task>-reviewer-rcN`。只读业务文件，可按授权独立运行验证，临时测试产物与审查报告放在自己目录。直接核对原计划中的任务、全局约束、相关依赖、实际改动和证据，独立得出结论。worker 报告只用作定位线索，worker 的判断不能代替审查证据。两个角色不共用会话，也不让 worker 代审自己的改动。
 
 逐项核对任务验收、原约束、完整性、越界修改、文件版本和依赖风险。缺证据不能 PASS。报告为 reviewer.json，包含与 worker 相同的身份及文件版本绑定、每项条件结论、问题位置、修复要求、PASS/FAIL/BLOCKED、受影响旧任务和需复验条件。
 
@@ -67,16 +71,24 @@ leader 校验发送者等于本轮注册 pane；其余任务的迟到消息、�
 
 helper 返回 FINAL_AUDIT 后，leader 单独派发一次最终验收给全新 reviewer。reviewer 独立核对需求覆盖、全部必做任务、现行文件版本、组合验收和剩余临时项。先将结果写入运行目录下本次验收的独立报告，再通过完成报文发送报告路径、结论及必要的失效任务和下一动作。整体验收消息以本次派发 ID 校验，不作为单步骤的 REVIEW_DONE 写入事件。发现遗漏或证据失效时，leader 按审查指令记录必要的 INVALIDATE，再派新 worker 和 reviewer 处理。leader 根据验收结论汇报完成或披露阻塞、豁免和未验证项，并继续驻留。
 
-## 恢复
-
-### 上传失败后的复核接管
+## 上传失败后的复核接管
 
 任务进入 START 后，leader 为本轮预先分配唯一的独立 reviewer，核实它的 pane 与 Codex 会话 ID，并在自己的 Herdr pane 中运行 `python review_dispatch.py arm <run-dir> <task> <round> <leader-rollout.jsonl> <reviewer-pane> <reviewer-session>`。使用 scripts 目录中的脚本和真实绝对路径。START 必须登记实际 worker 的 pane 和 session_id。已有 WORKER_DONE 的运行可在确认没有已派发或正在执行的同轮复核后接入；已有 reviewer 时沿用原人。任何竞争注册都必须复用已有绑定，禁止发给第二个 reviewer。未接入的旧轮次沿用原流程。
 
-绑定成功后，立即把本轮计划、授权范围和等待指令发给已绑定的 reviewer，同时把绑定状态告知 worker。reviewer 在自己的 pane 执行 `python review_dispatch.py wait <run-dir> <task> <round>`。waiting 时原地续等。worker 完成所有业务写入并持久化最终报告后，将完整 WORKER_DONE 事件从 stdin 传给 `python review_dispatch.py publish <run-dir> <task> <round>`，保留原有事件字段，附带注册身份、报告路径与文件 SHA-256（内容摘要）。轮次的 WORKER_DONE 只由该 worker 发布，随后向 leader 发送原 Done 通知。遇到发布中断时以相同事件重试。
+绑定成功后，立即把本轮计划、授权范围和等待指令发给已绑定的 reviewer，同时把绑定状态告知 worker。reviewer 在自己的 pane 执行 `python review_dispatch.py wait <run-dir> <task> <round>`。使用默认 55 秒本地等待，工具单次等待覆盖该时长（最多 60 秒）。工具提前返回会话 ID 时接续同一进程。仅当进程返回 waiting 才静默续等，避免另查 pane、重复读取规则或重发 READY。worker 完成所有业务写入并持久化最终报告后，将完整 WORKER_DONE 事件从 stdin 传给 `python review_dispatch.py publish <run-dir> <task> <round>`，保留原有事件字段，附带注册身份、报告路径与文件 SHA-256（内容摘要）。轮次的 WORKER_DONE 只由该 worker 发布，随后向 leader 发送原 Done 通知。遇到发布中断时以相同事件重试。
 
 正常情况下 leader 核对 Done 后执行 `python review_dispatch.py release <run-dir> <task> <round>`，在同一注册中放行复核。leader 不再次 record WORKER_DONE 或另派 reviewer。若 leader 最新回合因本机转发器上传请求体而明确返回 502/504，等待者从账本核对本轮 WORKER_DONE 和报告摘要后可自行接管。人工中断、正在执行、普通超时及旧轮次失败均不能触发。accepted 表示本会话取得复核任务，already_accepted 表示同一任务已登记，只核对并接续本会话尚未完成的工作。迟到的 release 复用同一收件记录。复核完成后的独立报告、Done、收尾与后续步骤仍由原协议处理。
+
+## 恢复
 
 恢复 worker 使用单独的一次性会话，只读计划、事件、报告、当前文件和 Herdr 存活代理。通过短报文向 leader 报告活动身份、最大事件序号、已完成消息 ID、leader/owned pane、下一动作、对应任务 ID 和需复验项。不得把完整文件内容搬入报文。
 
 崩溃前已持久化报告但缺 Done：恢复 worker 校验身份、版本、完成性和进程结束后，发送明确 RECOVERED_DONE，leader 才记原完成事件。报告不完整、活动进程仍写入或无法验证则 BLOCKED/ORPHAN，不冒充 Done。保留所有旧 leader，不关闭非本运行拥有的 pane。
+
+## Windows
+
+Herdr 服务端与 Codex 客户端权限须兼容，新会话优先使用同一普通用户。直接发送报文遇到 elevated-server `PermissionDenied`，核对命令前缀规则及双方权限。确认不匹配后上报一次通信阻塞，安排修复启动方式，禁止用 `require_escalated` 重试常规报文。
+
+必须由提权服务端接收普通客户端时，仅在获批维护窗口显式选择 `--allow-unelevated-clients`，启用前用临时 pane 验证投递。服务端承载存活 leader 时严禁重启。
+
+源 pane 位于项目目录且 `terminal.new_cwd` 为默认值 `follow` 时，使用 `herdr pane split --current --direction right --no-focus`，按布局可用 `down`。否则用 `--cwd` 指定已解析并加引号的绝对项目路径。

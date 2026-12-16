@@ -27,6 +27,11 @@ def encode(value):
     return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
 
 
+def write_result(value):
+    line = json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    sys.stdout.buffer.write((line + '\n').encode('utf-8'))
+
+
 def persist(path, value, replace=False):
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -238,9 +243,9 @@ def main():
         else:
             result = next_action(read_json(args.plan), args.directory, stdin_json() if args.decision else None, args.deferred)
     except (OSError, ValueError, TypeError, KeyError) as error:
-        sys.stdout.buffer.write(encode({'action': 'BLOCKED', 'error': str(error)}))
+        write_result({'action': 'BLOCKED', 'error': str(error)})
         return 1
-    sys.stdout.buffer.write(encode(result))
+    write_result(result)
     return 0
 
 

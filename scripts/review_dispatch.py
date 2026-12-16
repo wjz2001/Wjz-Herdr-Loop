@@ -72,7 +72,10 @@ def upload_failure(path):
 
 
 def current(directory, task, number):
-    events = runtime.load_events(directory)
+    return active_checkpoint(runtime.load_events(directory), task, number)
+
+
+def active_checkpoint(events, task, number):
     if not events:
         raise ValueError('Run has no checkpoint')
     e = events[-1]
@@ -100,8 +103,9 @@ def arm(directory, task, number, leader_path, receiver_pane, receiver_session):
             or leader[0] == receiver_pane or leader[1] == receiver_session
             or not receiver_pane or not receiver_session):
         raise ValueError('Leader or reviewer identity mismatch')
-    current(directory, task, number)
-    starts = [e for e in runtime.load_events(directory) if e['event'] == 'START'
+    events = runtime.load_events(directory)
+    active_checkpoint(events, task, number)
+    starts = [e for e in events if e['event'] == 'START'
               and (e['task'], e['round']) == (task, number)]
     if len(starts) != 1:
         raise ValueError('Missing unique start event')
@@ -164,6 +168,12 @@ def release(directory, task, number):
     return {'status': 'released'}
 
 
+def event_versions(directory):
+    with os.scandir(directory / 'events') as entries:
+        return {entry.name: (entry.stat().st_mtime_ns, entry.stat().st_size)
+                for entry in entries if entry.name.lower().endswith('.json')}
+
+
 def receive(directory, task, number, seconds):
     from datetime import datetime
     slot = location(directory, task, number)
@@ -176,8 +186,12 @@ def receive(directory, task, number, seconds):
     end = time.monotonic() + min(55, max(0, seconds))
     release_path = slot / 'release.json'
     inbox_path = slot / 'inbox.json'
+    previous_versions = None
     while True:
-        event = current(directory, task, number)
+        versions = event_versions(directory)
+        if versions != previous_versions:
+            event = current(directory, task, number)
+            previous_versions = versions
         if event['event'] == 'WORKER_DONE':
             checkpoint = {'event_id': event['event_id'], 'seq': event['seq']}
             released = release_path.exists() and runtime.read_json(release_path) == checkpoint
@@ -223,9 +237,9 @@ def main():
         else:
             result = receive(*scope, args.seconds)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(json.dumps({'status': 'blocked', 'error': str(exc)}))
+        runtime.write_result({'status': 'blocked', 'error': str(exc)})
         return 1
-    print(json.dumps(result))
+    runtime.write_result(result)
     return 0
 
 
