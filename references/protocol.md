@@ -4,9 +4,9 @@
 
 用户批准范围和仓库规则优先。通过 Herdr 向本运行已核实的 pane ID 派工和回报，禁用内置子代理替代 pane。派工目标为新会话，状态回报 leader。formatter 与 leader 用各自新建的 ID 交接，禁止沿用旧计划中的目标。
 
-常规派工、READY、START、Done、BLOCKED 和反思结论已获本运行内部通信授权。单独核验 HERDR_ENV 后，每次投递直接调用 `herdr agent prompt <pane-id> <message>`，参数用字面量，禁止前置表达式、脚本包装、逐条索权。通信授权仅限报文。投递失败按 Leader 节的投递规则处理，Windows 权限错误见 Windows 节。
+常规派工、READY、START、`DONE`、BLOCKED 和反思结论已获本运行内部通信授权。单独核验 HERDR_ENV 后，每次投递直接调用 `herdr agent prompt <pane-id> <message>`，参数用字面量，禁止前置表达式、脚本包装、逐条索权。通信授权仅限报文。投递失败按 Leader 节的投递规则处理，Windows 权限错误见 Windows 节。
 
-报文使用紧凑单行英文 JSON，必含 goal/context/constraints/output。自然语言字段用英文，保留原始错误、ID、数值、路径和证据，省略重复背景。context 必含 run、role、pane、message_id，单步骤另含 task、round，最终验收使用派发 ID。Done 和事件 ID 必须唯一。完成报文携带 event、report 及必要的 verdict/action/next_task。反思放行只发送字面量 `FINE`，按反思节核验。示例中的 ID 和路径按实际替换。
+报文使用紧凑单行英文 JSON，必含 goal/context/constraints/output。自然语言字段用英文，保留原始错误、ID、数值、路径和证据，省略重复背景。context 必含 run、role、pane、message_id，单步骤另含 task、round，最终验收使用派发 ID。完成报文的 goal 固定为 `DONE`，消息 ID 和事件 ID 必须唯一。完成报文携带 event、report 及必要的 verdict/action/next_task。通过结论使用 `verdict: "PASS"` 随审查完成报文发送。反思放行只发送字面量 `FINE`，按反思节核验。示例中的 ID 和路径按实际替换。
 
 ```json
 {"goal":"DONE","context":{"run":"R1","task":"T007","role":"reviewer","round":1,"pane":"w1:p3","message_id":"R1-T007-review-1"},"constraints":"durable;no-more-writes","output":{"event":"REVIEW_DONE","report":".herdr-loop/R1/T007/1/reviewer.json","verdict":"PASS","action":"NEXT","next_task":"T008"}}
@@ -14,11 +14,11 @@
 
 发送时禁用 `--wait`，避免互等。leader 忙时输入可能排队，发送者无需等待 ACK。notification 不能代替收件，leader 定期处理输入，漏信号时派只读恢复 worker，禁止自行读取报告补信号。
 
-所有角色默认静默。常规校验、等待、重试、收件和交接只执行必要操作并发送协议要求的报文，省略过程播报、收件确认和回合末总结。禁止把其他角色的报文或报告复述成确认或进度。入口和 leader 仅在需要用户决策、出现实质变化或阻塞、用户追问或交付结果时简短说明。formatter 负责自己的提案、交付和选择。其余角色通过协议报文回报。相同阻塞只对用户报告一次。
+所有角色默认静默。常规校验、等待、重试、收件和交接只执行必要操作并发送协议要求的报文，省略过程播报、收件确认和回合末总结。常规 `DONE` 和 `PASS` 通过内部报文传递，leader 核验、记录并静默推进。禁止把其他角色的报文或报告复述成确认或进度。入口和 leader 仅在需要用户决策、出现实质变化或阻塞、用户追问或交付结果时简短说明。formatter 负责自己的提案、交付和选择。其余角色通过协议报文回报。相同阻塞只对用户报告一次。
 
 各角色只在自身职责和授权内排查、重试。发现职责外的问题时，把原因和下一步所需信息报告给负责交接或调度的角色。派发失败、等待超时或对方不可用时，禁止跨角色代做。worker/reviewer 报告按验收项 ID 或原文位置关联结论、证据路径及必要诊断，保留原始错误和必需字段。授权、安全或证据缺口须及时上报。
 
-leader 校验发送者等于本轮注册 pane；其余任务的迟到消息、重复消息或不完整消息不能触发关闭或派工。保存状态先于关闭和派工。Done 发出后，发送者停止写入并结束当前 turn。leader 确认对应 worker 或 reviewer 已停止工作，再关闭该会话和 pane。Herdr idle/done 本身不能替代 Done。
+leader 校验发送者等于本轮注册 pane；其余任务的迟到消息、重复消息或不完整消息不能触发关闭或派工。保存状态先于关闭和派工。`DONE` 发出后，发送者停止写入并静默结束当前 turn。leader 确认对应 worker 或 reviewer 已停止工作，再关闭该会话和 pane。Herdr idle/done 本身不能替代 `DONE`。
 
 leader 每次派工都在报文中给出 `pane_title`，并要求 `Rename your own pane before starting.` 接收方先改自己的 pane 并核对标题，再操作任务材料。已有标题按原命名规则派发。worker、绑定或即时 reviewer、最终验收、恢复 worker 和两种反思均适用。改名失败按投递故障处理，开工等待改名成功。
 
@@ -60,7 +60,7 @@ leader 每次派工都在报文中给出 `pane_title`，并要求 `Rename your o
 
 持久化 worker.json：run/task/round、计划 hash、来源要求、实施前工作区状态及证据路径、实施前后文件 hash、完整改动范围、逐项验收结果、运行命令/退出码/证据路径、未完成事项和依赖风险。未经允许不覆盖用户改动或撤销旧任务。重复验证只有输入、代码、环境及适用要求均相同才复用。
 
-业务补丁和报告全部写完，发送 Done，结束本轮。没有“等待审查”阶段。即使 PARTIAL/BLOCKED 也不重新使用此 worker。失败后的修复来自另一个新 worker。
+业务补丁和报告全部写完，发送 `DONE`，静默结束本轮。没有“等待审查”阶段。即使 PARTIAL/BLOCKED 也不重新使用此 worker。失败后的修复来自另一个新 worker。
 
 ## Reviewer
 
@@ -75,7 +75,7 @@ leader 每次派工都在报文中给出 `pane_title`，并要求 `Rename your o
 - BLOCKED：可提供其他就绪任务 NEXT，但被阻塞任务保持未完成。没有就绪任务则 BLOCKED。
 - TEMPORARY：只能依据本次明确的用户授权；报告保存授权证据、允许依赖 ID、限制和最终补验义务。
 
-先持久化报告，再发送带 verdict/action 的 Done，结束本轮。不写业务补丁，不再参与下一轮。
+先持久化报告，再发送带 verdict/action 的 `DONE`，静默结束本轮。不写业务补丁，不再参与下一轮。
 
 ## 反思
 
@@ -105,15 +105,15 @@ helper 返回 FINAL_AUDIT 后，leader 单独派发一次最终验收给全新 r
 
 任务进入 START 后，leader 为本轮预先分配唯一的独立 reviewer，核实它的 pane 与 Codex 会话 ID，并在自己的 Herdr pane 中运行 `python review_dispatch.py arm <run-dir> <task> <round> <leader-rollout.jsonl> <reviewer-pane> <reviewer-session>`。使用 scripts 目录中的脚本和真实绝对路径。START 必须登记实际 worker 的 pane 和 session_id。已有 WORKER_DONE 的运行可在确认没有已派发或正在执行的同轮复核后接入；已有 reviewer 时沿用原人。任何竞争注册都必须复用已有绑定，禁止发给第二个 reviewer。未接入的旧轮次沿用原流程。
 
-绑定成功后，立即把本轮计划、授权范围和等待指令发给已绑定的 reviewer，同时把绑定状态告知 worker。reviewer 在自己的 pane 执行 `python review_dispatch.py wait <run-dir> <task> <round>`。使用默认 55 秒本地等待，工具单次等待覆盖该时长（最多 60 秒）。工具提前返回会话 ID 时接续同一进程。仅当进程返回 waiting 才静默续等，避免另查 pane、重复读取规则或重发 READY。worker 完成所有业务写入并持久化最终报告后，将完整 WORKER_DONE 事件从 stdin 传给 `python review_dispatch.py publish <run-dir> <task> <round>`，保留原有事件字段，附带注册身份、报告路径与文件 SHA-256（内容摘要）。轮次的 WORKER_DONE 只由该 worker 发布，随后向 leader 发送原 Done 通知。遇到发布中断时以相同事件重试。
+绑定成功后，立即把本轮计划、授权范围和等待指令发给已绑定的 reviewer，同时把绑定状态告知 worker。reviewer 在自己的 pane 执行 `python review_dispatch.py wait <run-dir> <task> <round>`。使用默认 55 秒本地等待，工具单次等待覆盖该时长（最多 60 秒）。工具提前返回会话 ID 时接续同一进程。仅当进程返回 waiting 才静默续等，避免另查 pane、重复读取规则或重发 READY。worker 完成所有业务写入并持久化最终报告后，将完整 WORKER_DONE 事件从 stdin 传给 `python review_dispatch.py publish <run-dir> <task> <round>`，保留原有事件字段，附带注册身份、报告路径与文件 SHA-256（内容摘要）。轮次的 WORKER_DONE 只由该 worker 发布，随后向 leader 发送 `DONE`。遇到发布中断时以相同事件重试。
 
-正常情况下 leader 核对 Done 后执行 `python review_dispatch.py release <run-dir> <task> <round>`，在同一注册中放行复核。leader 不再次 record WORKER_DONE 或另派 reviewer。若 leader 最新回合因本机转发器上传请求体而明确返回 502/504，等待者从账本核对本轮 WORKER_DONE 和报告摘要后可自行接管。人工中断、正在执行、普通超时及旧轮次失败均不能触发。accepted 表示本会话取得复核任务，already_accepted 表示同一任务已登记，只核对并接续本会话尚未完成的工作。迟到的 release 复用同一收件记录。复核完成后的独立报告、Done、收尾与后续步骤仍由原协议处理。
+正常情况下 leader 核对 `DONE` 后执行 `python review_dispatch.py release <run-dir> <task> <round>`，在同一注册中放行复核。leader 不再次 record WORKER_DONE 或另派 reviewer。若 leader 最新回合因本机转发器上传请求体而明确返回 502/504，等待者从账本核对本轮 WORKER_DONE 和报告摘要后可自行接管。人工中断、正在执行、普通超时及旧轮次失败均不能触发。accepted 表示本会话取得复核任务，already_accepted 表示同一任务已登记，只核对并接续本会话尚未完成的工作。迟到的 release 复用同一收件记录。复核完成后的独立报告、`DONE`、收尾与后续步骤仍由原协议处理。
 
 ## 恢复
 
 恢复 worker 使用单独的一次性会话，只读核对计划、事件、报告、当前文件和 Herdr 存活代理。通过短报文向 leader 报告活动身份、最大事件序号、已完成消息 ID、leader/owned pane、建议下一动作、对应任务 ID 和需复验项。用 `next` 检查未完成的反思或 STOP，并核对原派发身份和投递证据。状态写入、派发、业务修改和正式验收交给相应角色。不得把完整文件内容搬入报文。
 
-崩溃前已持久化报告但缺 Done：恢复 worker 校验身份、版本、完成性和进程结束后，发送明确 RECOVERED_DONE，leader 才记原完成事件。报告不完整、活动进程仍写入或无法验证则 BLOCKED/ORPHAN，不冒充 Done。保留所有旧 leader，不关闭非本运行拥有的 pane。
+崩溃前已持久化报告但缺 `DONE`：恢复 worker 校验身份、版本、完成性和进程结束后，发送明确 RECOVERED_DONE，leader 才记原完成事件。报告不完整、活动进程仍写入或无法验证则 BLOCKED/ORPHAN，不冒充 `DONE`。保留所有旧 leader，不关闭非本运行拥有的 pane。
 
 ## Windows
 

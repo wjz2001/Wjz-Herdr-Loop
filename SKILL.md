@@ -4,7 +4,7 @@ description: Execute requested Herdr plan loops with a persistent leader, indepe
 ---
 
 Output
-- Every role is silent by default. Skip commentary and final text for routine checks, waits, retries, handoffs and event handling. Never echo raw events or summarize another role's report as an acknowledgment or progress update.
+- Every role is silent by default. Skip commentary and final text for routine checks, waits, retries, handoffs and event handling, including routine `DONE` and `PASS`. Send required internal messages and continue scheduling silently. Never echo raw events or summarize another role's report as an acknowledgment or progress update.
 - The entry session, then leader, speaks briefly in Simplified Chinese for required decisions or approvals, material changes, blockers, deferred items, requested status and final results with gaps. Formatter handles its own proposal, delivery and choice. Other roles report through the protocol. If a higher rule requires an update, combine obligations in the shortest useful message.
 - Between agents use compact English single-line JSON (goal/context/constraints/output). Preserve actionable facts and original errors. Prefer IDs, enums and paths. A reflector's clearance is exactly `FINE`. End the turn silently after a result.
 
@@ -23,7 +23,7 @@ Read on demand
 - Troubleshoot and retry within your own role. Never take over another role's work after a failure. Leader uses the plan, governing instructions and dispatch state, with business files, reports, diffs and validation logs reserved for the assigned roles.
 - For implementation and fixes, leader gives worker and reviewer the same write scope, protected paths, and behavior and acceptance requirements. Worker pursues the smallest authorized fix and viable alternatives in the same round. Report BLOCKED only when reasonable authorized paths are exhausted or a required permission or prerequisite is missing. Reviewer checks actual changes against the pre-work state and fails scope violations or acceptance bypasses.
 - Formatter, worker, reviewer, recovery worker, task-reflector and global-reflector are disposable. Each new session handles one assignment. Close its session and pane after a validated result and a settled turn. A fix, re-review, final audit, recovery or reflection gets a fresh session.
-- Done means complete durable report and no further sender writes. Only independent valid PASS passes; provisional scheduling != PASS.
+- Completion messages use `goal: "DONE"` with the required identity, event and report fields. `DONE` means the report is durable and the sender has finished writing. Only an independent valid `PASS` verdict passes; provisional scheduling != PASS.
 
 Physical-device tests
 - For a user-requested device setup action, dispatch one worker within the current run with the specific device, app, and stop condition. Keep setup outside the formal acceptance round.
@@ -39,12 +39,12 @@ If dispatch fails, reconcile the existing session and delivery first. Retry a co
 1. RUN_NEXT -> leader sends a specific plan step ID to a fresh worker. Worker renames its pane first, verifies authorization and dependencies, then sends START before editing. Leader records START.
 2. At START pre-register one independent reviewer. Follow [binding and recovery](references/protocol.md#上传失败后的复核接管) for arm → publish → release/wait. Reuse that binding on recovery.
 
-   Unarmed Worker Done: validate run/task/round/sender/required fields, record WORKER_DONE, confirm writes ended and close worker. Dispatch a fresh reviewer with the plan step, worker report path and round for independent review.
-3. Reviewer Done: record REVIEW_DONE before close/dispatch. Close reviewer and check `next` for reflection before continuing. FIX -> fresh worker receives the same task ID and review report path, then checks and fixes the reported issues.
+   Unarmed Worker `DONE`: validate run/task/round/sender/required fields, record WORKER_DONE, confirm writes ended and close worker. Dispatch a fresh reviewer with the plan step, worker report path and round for independent review.
+3. Reviewer `DONE`: record REVIEW_DONE before close/dispatch. Close reviewer and check `next` for reflection before continuing. FIX -> fresh worker receives the same task ID and review report path, then checks and fixes the reported issues.
    - Each task gets an independent read-only task-reflector every five recorded reviews. A global-reflector requires at least five recorded reviews and at least two distinct tasks in the global window. Do task reflection first when both are due.
    - Pause normal dispatch until due reflections clear. `FINE` -> leader records silently and advances. `STOP` -> halt normal work and address the reported issue first. Follow [反思](references/protocol.md#反思).
 4. After normal queue ends, immediately tell user provisional items; resolve through same loop. Only after all items handled enter FINAL_AUDIT.
-5. Missing messages/blocked/unknown/timeouts/exits != success. Check Herdr; optional fresh disposable read-only recovery worker verifies artifacts, sends instructions. Never close active agents without matching current-round valid Done; record abnormal agents ORPHAN; No concurrent old/new business writes.
+5. Missing messages/blocked/unknown/timeouts/exits != success. Check Herdr; optional fresh disposable read-only recovery worker verifies artifacts, sends instructions. Never close active agents without matching current-round valid `DONE`; record abnormal agents ORPHAN; No concurrent old/new business writes.
 6. Wait silently in segments ≤60s. Resume the same wait on timeout. Preserve project validation timeouts. Continue until PASS or a confirmed blocker. A task blocker permits other ready tasks when no reflection stop is active.
 
 FINAL_AUDIT → fresh independent reviewer. Follow 临时事项与最终核对. Leader reports the outcome and stays resident.
