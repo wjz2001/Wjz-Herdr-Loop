@@ -6,7 +6,7 @@
 
 常规派工、READY、START、Done、BLOCKED 和反思结论已获本运行内部通信授权。单独核验 HERDR_ENV 后，每次投递直接调用 `herdr agent prompt <pane-id> <message>`，参数用字面量，禁止前置表达式、脚本包装、逐条索权。通信授权仅限报文。投递失败按 Leader 节的投递规则处理，Windows 权限错误见 Windows 节。
 
-报文使用紧凑单行英文 JSON，必含 goal/context/constraints/output。自然语言字段用英文，保留原始错误、ID、数值、路径和证据，省略重复背景。context 必含 run、role、pane、message_id，单步骤另含 task、round，最终验收使用派发 ID。Done 和事件 ID 必须唯一。完成报文携带 event、report 及必要的 verdict/action/next_task。反思放行只发送字面量 `Fine`，按反思节核验。示例中的 ID 和路径按实际替换。
+报文使用紧凑单行英文 JSON，必含 goal/context/constraints/output。自然语言字段用英文，保留原始错误、ID、数值、路径和证据，省略重复背景。context 必含 run、role、pane、message_id，单步骤另含 task、round，最终验收使用派发 ID。Done 和事件 ID 必须唯一。完成报文携带 event、report 及必要的 verdict/action/next_task。反思放行只发送字面量 `FINE`，按反思节核验。示例中的 ID 和路径按实际替换。
 
 ```json
 {"goal":"DONE","context":{"run":"R1","task":"T007","role":"reviewer","round":1,"pane":"w1:p3","message_id":"R1-T007-review-1"},"constraints":"durable;no-more-writes","output":{"event":"REVIEW_DONE","report":".herdr-loop/R1/T007/1/reviewer.json","verdict":"PASS","action":"NEXT","next_task":"T008"}}
@@ -42,6 +42,8 @@ leader 每次派工都在报文中给出 `pane_title`，并要求 `Rename your o
 
 只负责调度、事件记录、角色协调和结果汇报。首次读计划及适用规则，选择依赖就绪步骤。收到回报后静默校验和记录，写入 REVIEW_DONE 后及恢复调度时用 `next` 优先检查反思，再推进常规动作。派发任务 ID、轮次、授权范围、运行目录、必要文件路径及接收方应改成的 pane 标题。修复附 reviewer 报告路径，审查附 worker 报告路径。保留调度、身份、去重、序号、授权、阻塞和关闭保护所需状态。仅管理本运行临时 pane，可查看 Herdr 状态。业务文件、差异、报告正文、验证日志、实施和审查均交给相应独立角色。
 
+实施和修复派工写明允许修改的业务文件或目录、受保护路径、必须保留的行为和验收条件，并向本轮 reviewer 提供同一约束。计划未列 `write_scope` 时，从步骤、仓库规则和现有授权确定最小范围。需要澄清时，worker 可先做只读排查。worker 请求扩大范围时，leader 核对原因、所需最小范围和已有授权，缺少授权时向用户索权。新增范围在写入前由 leader 明确确认，本轮 reviewer 同步收到更新及授权依据。
+
 会话创建或启动失败时，先根据 Herdr 错误和状态核对目标 pane、会话与原派发记录。已有会话仍可用时复用它。只有确认没有可复用会话且原派发未被接收或执行，才补建同角色会话。遵守常驻 leader 的保护规则和已注册 reviewer 的绑定规则。
 
 投递失败时，发送者先核对错误、目标会话和投递状态。确认未送达且故障可恢复时，按原 message_id 重试原报文，保留任务和轮次。已投递、排队或状态不明时，等待并核对已有会话及匹配的回报，避免重复投递或派给第二个会话。接收者按 message_id 去重。缺少回报且需要核对业务证据时，由 leader 按恢复章节安排只读恢复 worker。确认无法恢复时，leader 将受影响的派发标记为 BLOCKED，只向用户报告一次。未触发反思暂停时可调度其他已就绪任务。
@@ -50,9 +52,13 @@ leader 每次派工都在报文中给出 `pane_title`，并要求 `Rename your o
 
 每次使用全新会话，只实施并自行验证 leader 指定的一个步骤或一轮修复。启动后先重命名 pane，首次用 `<task>-worker`，修复用 `<task>-worker-rcN`。首次 round=1，第一次修复 round=2，reviewer 对应同一 round。改名后按任务 ID 读取原计划步骤、适用的全局约束及必要材料。用 `runtime.py next` 核对依赖和事件，按需追查相关原始记录。修复时先读取本地 reviewer 报告和现有改动。独立审查和后续调度交给相应角色。
 
-实施前核对实际授权、依赖和当前文件。旧报告不能直接证明当前文件已通过。临时放行仅使用明确授权的依赖范围。任务缺失、依赖环或外部资料缺失时给出 BLOCKED，不凭空实施。
+实施前核对实际授权、依赖和当前文件，记录工作区状态及已有改动，供本轮差异归属核对。写入前确认目标及命令的写入范围，禁止修改受保护路径和范围外文件，工具生成的业务文件也适用。旧报告不能直接证明当前文件已通过。临时放行仅使用明确授权的依赖范围。
 
-持久化 worker.json：run/task/round、计划 hash、来源要求、实施前后文件 hash、完整改动范围、逐项验收结果、运行命令/退出码/证据路径、未完成事项和依赖风险。未经允许不覆盖用户改动或撤销旧任务。重复验证只有输入、代码、环境及适用要求均相同才复用。
+遇到障碍时，在本轮先利用现有证据定位原因，修复可恢复问题并重跑受影响的验收。优先复用现有实现和工具，选择能满足原验收的最小局部改动。未经授权，禁止增加大段旁路逻辑、引入依赖、改公共接口、吞掉错误、跳过检查或放宽验收。需要越出范围时，向 leader 提交原因、所需最小范围和影响，获确认前只推进范围内可独立完成的部分。
+
+只有合理的授权内路径已用尽，或缺少必需权限、依赖或资料且无法在本轮取得时，才报 BLOCKED。先完成不受影响的验收项，报告已尝试的方法及结果、仍卡住的验收项、证据和解除条件。仍有可行路径时，在同一会话继续实施和验证。
+
+持久化 worker.json：run/task/round、计划 hash、来源要求、实施前工作区状态及证据路径、实施前后文件 hash、完整改动范围、逐项验收结果、运行命令/退出码/证据路径、未完成事项和依赖风险。未经允许不覆盖用户改动或撤销旧任务。重复验证只有输入、代码、环境及适用要求均相同才复用。
 
 业务补丁和报告全部写完，发送 Done，结束本轮。没有“等待审查”阶段。即使 PARTIAL/BLOCKED 也不重新使用此 worker。失败后的修复来自另一个新 worker。
 
@@ -60,7 +66,7 @@ leader 每次派工都在报文中给出 `pane_title`，并要求 `Rename your o
 
 每次使用全新会话，只负责一次审查。任务审查先改名 `<task>-reviewer-rcN`。只读业务文件，可按授权独立运行验证，临时测试产物与审查报告放在自己目录。直接核对原计划中的任务、全局约束、相关依赖、实际改动和证据，独立得出结论。worker 报告只用作定位线索，worker 的判断不能代替审查证据。两个角色不共用会话，也不让 worker 代审自己的改动。
 
-逐项核对任务验收、原约束、完整性、越界修改、文件版本和依赖风险。缺证据不能 PASS。报告为 reviewer.json，包含与 worker 相同的身份及文件版本绑定、每项条件结论、问题位置、修复要求、PASS/FAIL/BLOCKED、受影响旧任务和需复验条件。
+逐项核对任务验收、原约束、完整性、文件版本和依赖风险。基于实施前的工作区状态独立核对本轮实际差异，覆盖新增、删除、重命名和内容变化，区分原有改动。超出派发范围、触及受保护路径或绕过原验收时，即使测试通过也判 FAIL。缺证据不能 PASS。报告为 reviewer.json，包含与 worker 相同的身份及文件版本绑定、每项条件结论、问题位置、修复要求、PASS/FAIL/BLOCKED、受影响旧任务和需复验条件。
 
 依据已读事件加上本轮拟议结论，确定下一调度指令。使用 helper next 时可以从 stdin 传入本轮结论进行预演；它不替 leader 更新状态。leader 记录同一结论后新 worker 必须重新核对任务选择，发现不一致则 BLOCKED，不能擅自切换已指定任务。
 
@@ -83,9 +89,9 @@ task-reflector 只读核对该任务的五轮证据，比较各轮做法和进�
 {"goal":"STOP","context":{"run":"R1","role":"task-reflector","task":"T007","round":5,"pane":"w1:p4","message_id":"R1-T007-reflect-5","review_seq":21},"constraints":"read-only","output":{"reason":"Retries repeat the same failing precondition","evidence":[".herdr-loop/R1/T007/5/reviewer.json"],"affected_tasks":["T007"],"next":"Verify the precondition before retrying"}}
 ```
 
-可以继续时，只向 leader 发 `Fine`，随即静默结束。leader 在派发前保留本次范围、事件边界、pane、会话 ID 和派发 ID。收到 `Fine` 时从已登记会话的出站投递记录核验来源和本次派发；收到 STOP 时校验同一派发和报文字段。leader 先记 REFLECTION_DONE 再收尾。`Fine` 静默放行，继续处理到期反思或直接派工。没有核实来源、会话中断或超时均保持暂停，恢复时先核对原派发和回报，避免重复派工。
+可以继续时，只向 leader 发 `FINE`，随即静默结束。leader 在派发前保留本次范围、事件边界、pane、会话 ID 和派发 ID。收到 `FINE` 时从已登记会话的出站投递记录核验来源和本次派发；收到 STOP 时校验同一派发和报文字段。leader 先记 REFLECTION_DONE 再收尾。`FINE` 静默放行，继续处理到期反思或直接派工。没有核实来源、会话中断或超时均保持暂停，恢复时先核对原派发和回报，避免重复派工。
 
-STOP 立即暂停整个运行的常规派工。leader 根据报告安排权限内的定向诊断及修复，必要时先 INVALIDATE 受影响的旧结论。针对已记录 STOP 中列出的任务，定向修复沿用 worker/reviewer 独立验收，派发双方用 `next --reflection-fix <task>` 核对，只派与当前原因有关的工作。处理后由同类全新反思会话独立复核原问题和新证据。收到匹配的 `Fine` 并入账后才推进其他到期反思及常规队列。真正缺少授权、依赖或环境条件时按阻塞报告，等待解决条件。
+STOP 立即暂停整个运行的常规派工。leader 根据报告安排权限内的定向诊断及修复，必要时先 INVALIDATE 受影响的旧结论。针对已记录 STOP 中列出的任务，定向修复沿用 worker/reviewer 独立验收，派发双方用 `next --reflection-fix <task>` 核对，只派与当前原因有关的工作。处理后由同类全新反思会话独立复核原问题和新证据。收到匹配的 `FINE` 并入账后才推进其他到期反思及常规队列。真正缺少授权、依赖或环境条件时按阻塞报告，等待解决条件。
 
 ## 临时事项与最终核对
 

@@ -6,7 +6,7 @@ description: Execute requested Herdr plan loops with a persistent leader, indepe
 Output
 - Every role is silent by default. Skip commentary and final text for routine checks, waits, retries, handoffs and event handling. Never echo raw events or summarize another role's report as an acknowledgment or progress update.
 - The entry session, then leader, speaks briefly in Simplified Chinese for required decisions or approvals, material changes, blockers, deferred items, requested status and final results with gaps. Formatter handles its own proposal, delivery and choice. Other roles report through the protocol. If a higher rule requires an update, combine obligations in the shortest useful message.
-- Between agents use compact English single-line JSON (goal/context/constraints/output). Preserve actionable facts and original errors. Prefer IDs, enums and paths. A reflector's clearance is exactly `Fine`. End the turn silently after a result.
+- Between agents use compact English single-line JSON (goal/context/constraints/output). Preserve actionable facts and original errors. Prefer IDs, enums and paths. A reflector's clearance is exactly `FINE`. End the turn silently after a result.
 
 Entry
 - Follow repo rules and current authorization. Historical approvals grant nothing. No automatic git add/commit/deploy/dependency installation. Before Herdr operations check HERDR_ENV=1 separately. Otherwise stop those operations and explain once.
@@ -21,10 +21,14 @@ Read on demand
 - New run: .herdr-loop/<run-id>/. Name the new leader session and pane leader. Preserve every leader for the lifetime of the workspace, including after completion, blockage, interruption or recovery. Never close, stop, kill, restart or replace a living leader, directly or via its pane, tab, window or workspace. Protect IDs, including when cleaning up children.
 - Entry routes the plan or recovery. Formatter converts and hands off one plan. Leader coordinates, records dispatch state and manages owned children. Worker implements one assigned step or fix. Reviewer independently verifies one assignment. Recovery worker checks state and evidence read-only.
 - Troubleshoot and retry within your own role. Never take over another role's work after a failure. Leader uses the plan, governing instructions and dispatch state, with business files, reports, diffs and validation logs reserved for the assigned roles.
+- For implementation and fixes, leader gives worker and reviewer the same write scope, protected paths, and behavior and acceptance requirements. Worker pursues the smallest authorized fix and viable alternatives in the same round. Report BLOCKED only when reasonable authorized paths are exhausted or a required permission or prerequisite is missing. Reviewer checks actual changes against the pre-work state and fails scope violations or acceptance bypasses.
 - Formatter, worker, reviewer, recovery worker, task-reflector and global-reflector are disposable. Each new session handles one assignment. Close its session and pane after a validated result and a settled turn. A fix, re-review, final audit, recovery or reflection gets a fresh session.
 - Done means complete durable report and no further sender writes. Only independent valid PASS passes; provisional scheduling != PASS.
 
 Physical-device tests
+- For a user-requested device setup action, dispatch one worker within the current run with the specific device, app, and stop condition. Keep setup outside the formal acceptance round.
+- When the user operates the device, the worker prepares the checks, gives one step at a time, and observes. The worker takes over only the steps explicitly delegated by the user.
+- When the user needs to scan a login QR code, the worker opens the app login screen, stops device input, and reports readiness immediately. The leader prompts the user to scan. Leave the screen in the foreground and wait for the user to confirm login before resuming device input. Keep the QR code and account data out of screenshots, logs, and handoff messages.
 - Prepare the approved test artifacts, device checks, observation and input sequence before the first input. Record the current operator and authorized device, app, and steps in the dispatch. Only one operator sends input at a time.
 - For timing-sensitive steps, an explicitly authorized worker runs the inputs serially and records observed state transitions, actual elapsed times, and results against the acceptance criteria. Apply temporary operator handoffs only to the authorized test and hand control back when it ends. Preserve the user's foreground and data constraints throughout.
 
@@ -38,7 +42,7 @@ If dispatch fails, reconcile the existing session and delivery first. Retry a co
    Unarmed Worker Done: validate run/task/round/sender/required fields, record WORKER_DONE, confirm writes ended and close worker. Dispatch a fresh reviewer with the plan step, worker report path and round for independent review.
 3. Reviewer Done: record REVIEW_DONE before close/dispatch. Close reviewer and check `next` for reflection before continuing. FIX -> fresh worker receives the same task ID and review report path, then checks and fixes the reported issues.
    - Each task gets an independent read-only task-reflector every five recorded reviews. A global-reflector requires at least five recorded reviews and at least two distinct tasks in the global window. Do task reflection first when both are due.
-   - Pause normal dispatch until due reflections clear. `Fine` -> leader records silently and advances. `STOP` -> halt normal work and address the reported issue first. Follow [反思](references/protocol.md#反思).
+   - Pause normal dispatch until due reflections clear. `FINE` -> leader records silently and advances. `STOP` -> halt normal work and address the reported issue first. Follow [反思](references/protocol.md#反思).
 4. After normal queue ends, immediately tell user provisional items; resolve through same loop. Only after all items handled enter FINAL_AUDIT.
 5. Missing messages/blocked/unknown/timeouts/exits != success. Check Herdr; optional fresh disposable read-only recovery worker verifies artifacts, sends instructions. Never close active agents without matching current-round valid Done; record abnormal agents ORPHAN; No concurrent old/new business writes.
 6. Wait silently in segments ≤60s. Resume the same wait on timeout. Preserve project validation timeouts. Continue until PASS or a confirmed blocker. A task blocker permits other ready tasks when no reflection stop is active.
