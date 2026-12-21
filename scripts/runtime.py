@@ -1,4 +1,5 @@
 import argparse
+from collections import defaultdict, deque
 import hashlib
 import json
 import os
@@ -7,8 +8,9 @@ import sys
 import tempfile
 
 
-EVENTS = {'START', 'WORKER_DONE', 'REVIEW_DONE', 'INVALIDATE'}
+EVENTS = {'START', 'WORKER_DONE', 'REVIEW_DONE', 'INVALIDATE', 'REFLECTION_DONE'}
 VERDICTS = {'PASS', 'FAIL', 'BLOCKED', 'TEMPORARY'}
+REFLECTION_INTERVAL = 5
 
 
 def reject_constant(value):
@@ -75,6 +77,19 @@ def validate_event(event):
                 raise ValueError('Temporary dispatch requires allowed_dependents')
             if any(not isinstance(task_id, str) or not task_id for task_id in dependents):
                 raise ValueError('Invalid allowed_dependents')
+    if event['event'] == 'REFLECTION_DONE':
+        if event.get('scope') not in {'task', 'global'} or event.get('verdict') not in {'FINE', 'STOP'}:
+            raise ValueError('Invalid reflection result')
+        review_seq = event.get('review_seq')
+        if type(review_seq) is not int or not 1 <= review_seq < event['seq']:
+            raise ValueError('Invalid reflection review sequence')
+        if event['verdict'] == 'STOP':
+            reason = event.get('reason')
+            affected = event.get('affected_tasks')
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError('Reflection stop requires a reason')
+            if not isinstance(affected, list) or any(not isinstance(task, str) or not task.strip() for task in affected):
+                raise ValueError('Invalid reflection affected tasks')
     return event
 
 
@@ -150,10 +165,12 @@ def replay(tasks, events):
     active_start_seq = None
     for event in events:
         task_id = event['task']
+        kind = event['event']
+        if kind == 'REFLECTION_DONE':
+            continue
         if task_id not in states:
             raise ValueError(f'Event references unknown task: {task_id}')
         state = states[task_id]
-        kind = event['event']
         if kind == 'INVALIDATE':
             if event['round'] != state['round'] or state['status'] not in VERDICTS:
                 raise ValueError(f'Invalid invalidation: {task_id}')
@@ -198,20 +215,79 @@ def replay(tasks, events):
     return states
 
 
-def next_action(plan, directory, decision=None, deferred=False):
+def pending_reflection(queues, stopped):
+    if stopped is not None:
+        return queues[stopped['scope']][0]
+    for scope in ('task', 'global'):
+        if queues[scope]:
+            return queues[scope][0]
+    return None
+
+
+def reflection_due(events):
+    queues = {'task': deque(), 'global': deque()}
+    task_reviews = defaultdict(list)
+    global_reviews = []
+    global_tasks = set()
+    global_number = 0
+    stopped = None
+    for event in events:
+        if event['event'] == 'REVIEW_DONE':
+            checkpoint = {field: event[field] for field in ('task', 'round')}
+            checkpoint['review_seq'] = event['seq']
+            reviews = task_reviews[event['task']]
+            reviews.append(event['seq'])
+            if len(reviews) == REFLECTION_INTERVAL:
+                queues['task'].append(dict(checkpoint, scope='task', from_seq=reviews[0]))
+                reviews.clear()
+            global_reviews.append(event['seq'])
+            global_tasks.add(event['task'])
+            if len(global_reviews) >= REFLECTION_INTERVAL and len(global_tasks) >= 2:
+                global_number += 1
+                queues['global'].append(dict(checkpoint, scope='global', from_seq=global_reviews[0], number=global_number))
+                global_reviews.clear()
+                global_tasks.clear()
+        elif event['event'] == 'REFLECTION_DONE':
+            checkpoint = pending_reflection(queues, stopped)
+            if checkpoint is None or any(
+                checkpoint[field] != event[field] for field in ('scope', 'task', 'round', 'review_seq')
+            ):
+                raise ValueError('Unexpected reflection result')
+            if event['verdict'] == 'STOP':
+                stopped = event
+            else:
+                queues[checkpoint['scope']].popleft()
+                stopped = None
+    checkpoint = pending_reflection(queues, stopped)
+    if stopped is not None:
+        return dict(checkpoint, stop=stopped)
+    return checkpoint
+
+
+def next_action(plan, directory, decision=None, deferred=False, reflection_fix=None):
     tasks = load_tasks(plan)
     events = load_events(directory, decision)
     states = replay(tasks, events)
     result = {'max_seq': max((event['seq'] for event in events), default=0)}
+    reflection = reflection_due(events)
     for task_id, state in states.items():
         if state['status'] in {'WORKING', 'REVIEW_PENDING'}:
             return dict(result, action='RECOVER', task=task_id, state=state)
+    if reflection is not None:
+        stopped = reflection.get('stop')
+        action = 'REFLECTION_BLOCKED' if stopped else 'REFLECT'
+        if reflection_fix is None or stopped is None or reflection_fix not in stopped['affected_tasks']:
+            return dict(result, action=action, reflection=reflection)
+    elif reflection_fix is not None:
+        return dict(result, action='BLOCKED', error='No reflection stop for this fix')
     temporary = [task['id'] for task in tasks if states[task['id']]['status'] == 'TEMPORARY']
     unresolved = [task for task in tasks if states[task['id']]['status'] not in {'PASS', 'TEMPORARY'}]
     if deferred:
         candidates = [task for task in tasks if task['id'] in temporary] + unresolved
     else:
         candidates = unresolved
+    if reflection_fix is not None:
+        candidates = [task for task in candidates if task['id'] == reflection_fix]
     for task in candidates:
         if task.get('enabled', True) is False or states[task['id']]['status'] == 'BLOCKED':
             continue
@@ -224,6 +300,8 @@ def next_action(plan, directory, decision=None, deferred=False):
         )
         if satisfied:
             return dict(result, action='NEXT', task=task['id'], round=states[task['id']]['round'] + 1)
+    if reflection is not None:
+        return dict(result, action='REFLECTION_BLOCKED', reflection=reflection)
     if unresolved:
         return dict(result, action='BLOCKED', tasks=[task['id'] for task in unresolved], temporary=temporary)
     if temporary:
@@ -246,6 +324,7 @@ def main():
     next_parser.add_argument('directory')
     next_parser.add_argument('--decision', action='store_true')
     next_parser.add_argument('--deferred', action='store_true')
+    next_parser.add_argument('--reflection-fix', metavar='TASK')
     args = parser.parse_args()
     try:
         if args.command == 'validate-json':
@@ -257,7 +336,10 @@ def main():
         elif args.command == 'record':
             result = record(args.directory, stdin_json())
         else:
-            result = next_action(read_json(args.plan), args.directory, stdin_json() if args.decision else None, args.deferred)
+            result = next_action(
+                read_json(args.plan), args.directory, stdin_json() if args.decision else None,
+                args.deferred, args.reflection_fix,
+            )
     except (OSError, ValueError, TypeError, KeyError) as error:
         write_result({'action': 'BLOCKED', 'error': str(error)})
         return 1

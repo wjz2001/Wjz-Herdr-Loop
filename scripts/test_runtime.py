@@ -30,6 +30,13 @@ class RuntimeTests(unittest.TestCase):
                 event.update(verdict=verdict, **fields)
             runtime.record(self.directory, event)
 
+    def record_reflection(self, reflection, verdict='FINE', **fields):
+        event = self.event(
+            reflection['task'], 'REFLECTION_DONE', reflection['round'],
+            scope=reflection['scope'], review_seq=reflection['review_seq'], verdict=verdict, **fields,
+        )
+        runtime.record(self.directory, event)
+
     def test_leader_record_never_reads_files_and_duplicate_is_rejected(self):
         event = self.event('T1', 'START')
         with patch.object(Path, 'read_text', side_effect=AssertionError('Leader read')):
@@ -103,6 +110,87 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((result['task'], result['round']), ('T1', 2))
         self.complete('T1', round_number=2)
         self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T2')
+
+    def test_global_reflection_waits_for_a_second_task(self):
+        for number in range(1, 5):
+            self.complete('T1', 'FAIL', number)
+            result = runtime.next_action(self.plan, self.directory)
+            self.assertEqual((result['action'], result['round']), ('NEXT', number + 1))
+        self.complete('T1', round_number=5)
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual(result['action'], 'REFLECT')
+        self.assertEqual(result['reflection'], dict(scope='task', task='T1', round=5, from_seq=3, review_seq=15))
+        self.record_reflection(result['reflection'])
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T2')
+        self.complete('T2')
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual(result['action'], 'REFLECT')
+        self.assertEqual(result['reflection'], dict(scope='global', task='T2', round=1, number=1, from_seq=3, review_seq=19))
+        self.record_reflection(result['reflection'])
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'FINAL_AUDIT')
+
+    def test_task_reflection_precedes_global_and_carries_its_own_rounds(self):
+        self.plan['tasks'][1][1] = []
+        for number in range(1, 5):
+            self.complete('T1', 'FAIL', number)
+        self.complete('T2', 'FAIL')
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual(result['reflection']['scope'], 'global')
+        self.record_reflection(result['reflection'])
+        self.complete('T1', round_number=5)
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual(result['reflection']['scope'], 'task')
+        self.record_reflection(result['reflection'])
+
+        for number in range(2, 6):
+            self.complete('T2', 'FAIL', number)
+        result = runtime.next_action(self.plan, self.directory, deferred=True)
+        self.assertEqual((result['action'], result['reflection']['scope']), ('REFLECT', 'task'))
+        self.assertEqual((result['reflection']['task'], result['reflection']['from_seq']), ('T2', 15))
+        self.record_reflection(result['reflection'])
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual((result['reflection']['scope'], result['reflection']['number']), ('global', 2))
+        self.assertEqual(result['reflection']['from_seq'], 19)
+
+    def test_reflection_stop_only_allows_the_reported_fix(self):
+        for number in range(1, 5):
+            self.complete('T1', 'FAIL', number)
+        self.complete('T1', round_number=5)
+        reflection = runtime.next_action(self.plan, self.directory)['reflection']
+        self.record_reflection(reflection, 'STOP', reason='Wrong precondition', affected_tasks=['T1'])
+        runtime.record(self.directory, self.event('T1', 'INVALIDATE', 5))
+        for target in (None, 'T2'):
+            result = runtime.next_action(self.plan, self.directory, reflection_fix=target)
+            self.assertEqual(result['action'], 'REFLECTION_BLOCKED')
+            self.assertEqual(result['reflection']['stop']['reason'], 'Wrong precondition')
+        result = runtime.next_action(self.plan, self.directory, reflection_fix='T1')
+        self.assertEqual((result['action'], result['task'], result['round']), ('NEXT', 'T1', 6))
+        self.complete('T1', round_number=6)
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'REFLECTION_BLOCKED')
+        self.record_reflection(reflection)
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['task'], 'T2')
+
+    def test_reflection_rejects_a_result_for_a_different_checkpoint(self):
+        for number in range(1, 6):
+            self.complete('T1', 'FAIL', number)
+        reflection = runtime.next_action(self.plan, self.directory)['reflection']
+        self.record_reflection(dict(reflection, review_seq=12))
+        with self.assertRaisesRegex(ValueError, 'Unexpected reflection result'):
+            runtime.next_action(self.plan, self.directory)
+
+    def test_fifth_review_decision_does_not_count_until_recorded(self):
+        for number in range(1, 5):
+            self.complete('T1', 'FAIL', number)
+        runtime.record(self.directory, self.event('T1', 'START', 5))
+        runtime.record(self.directory, self.event('T1', 'WORKER_DONE', 5))
+        decision = self.event('T1', 'REVIEW_DONE', 5, verdict='PASS')
+        predicted = runtime.next_action(self.plan, self.directory, decision)
+        self.assertEqual(predicted['action'], 'REFLECT')
+        self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'RECOVER')
+        runtime.record(self.directory, decision)
+        with self.assertRaises(FileExistsError):
+            runtime.record(self.directory, decision)
+        self.assertEqual(runtime.next_action(self.plan, self.directory), predicted)
 
     def test_temporary_only_allows_scoped_dispatch_and_requires_resolution(self):
         self.complete('T1', 'TEMPORARY', authorization='User approval', allowed_dependents=['T2'])

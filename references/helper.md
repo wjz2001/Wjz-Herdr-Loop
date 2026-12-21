@@ -22,17 +22,21 @@
 {"run":"R1","event_id":"R1-T007-review-1","seq":3,"task":"T007","round":1,"event":"REVIEW_DONE","report":".herdr-loop/R1/T007/1/reviewer.json","verdict":"PASS"}
 ```
 
-允许事件 START、WORKER_DONE、REVIEW_DONE、INVALIDATE。REVIEW_DONE verdict 为 PASS、FAIL、BLOCKED、TEMPORARY；TEMPORARY 必须带非空 authorization 和 allowed_dependents（允许临时调度的直接依赖任务 ID）。INVALIDATE 用于显式撤销失效证据。
+允许事件 START、WORKER_DONE、REVIEW_DONE、INVALIDATE、REFLECTION_DONE。REVIEW_DONE verdict 为 PASS、FAIL、BLOCKED、TEMPORARY；TEMPORARY 必须带非空 authorization 和 allowed_dependents（允许临时调度的直接依赖任务 ID）。INVALIDATE 用于显式撤销失效证据。
+
+REFLECTION_DONE 由 leader 在核验回报后写入。task、round 来自触发反思的 REVIEW_DONE，另记其序号 review_seq、scope（`task` 或 `global`）和 verdict（`FINE` 或 `STOP`）。STOP 另记 reason、affected_tasks、证据和下一步。事件 ID 绑定本次派发，复核用新派发 ID，沿用原 review_seq。
 
 ## next
 
-`python runtime.py next <plan> <run-dir> [--decision] [--deferred]`
+`python runtime.py next <plan> <run-dir> [--decision] [--deferred] [--reflection-fix <task>]`
 
-`next` 只给 worker/reviewer/恢复 worker 用。读取计划和事件，接受对象任务及现有 `[id,deps,op,check]` 条目。未知结构返回 BLOCKED，代理可静态适配或提出问题。reviewer 和恢复 worker 向 leader 提供下一任务 ID，worker 核对已派发步骤是否就绪。辅助程序不设 JSON schema 入场门禁。
+`next` 供 leader、worker、reviewer 和恢复 worker 使用。读取计划和事件，接受对象任务及现有 `[id,deps,op,check]` 条目。未知结构返回 BLOCKED，代理可静态适配或提出问题。reviewer 和恢复 worker 向 leader 提供下一任务 ID，worker 核对已派发步骤是否就绪。leader 在 REVIEW_DONE、REFLECTION_DONE 入账及恢复时检查调度。辅助程序不设 JSON schema 入场门禁。
 
 `--decision` 从 stdin 接收一个尚未记录的 REVIEW_DONE/INVALIDATE 事件，在内存中预演下一步，供 reviewer 生成指令。`--deferred` 选择临时事项；正常执行结束后先输出 DEFERRED，不自动把临时项算通过。
 
 用返回的 action、task、round、max_seq 等字段判断调度。按需读取对应事件，避免回显完整历史。FINAL_AUDIT 仅指示派发最终验收，独立 reviewer 核对证据。
+
+REFLECT 和 REFLECTION_BLOCKED 优先于常规下一动作。`reflection` 提供 scope、task、round、from_seq、review_seq，全局窗口另有 number。两个序号均含边界，任务级进一步按 task 筛选，全局检查窗口内多个任务。REFLECTION_BLOCKED 还包含已入账的 stop。仅处理已记录 STOP 时使用 `--reflection-fix <task>`，它只选择该 STOP 列明且依赖就绪的指定任务，常规调度仍暂停。
 
 开始解决 TEMPORARY 时，helper 自动撤销其已通过的传递依赖任务；显式 INVALIDATE 同样传播。图外的共享文件、组合行为和证据影响仍由 reviewer 判断并补充失效事件，不能依靠图传播替代最终核对。
 
