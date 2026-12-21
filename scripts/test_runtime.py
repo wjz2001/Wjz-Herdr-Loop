@@ -47,6 +47,56 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.next_action(self.plan, self.directory, proposal)['task'], 'T2')
         self.assertEqual(runtime.next_action(self.plan, self.directory)['action'], 'RECOVER')
 
+    def test_reassignment_of_orphaned_starts_still_requires_review(self):
+        start = self.event('T1', 'START')
+        runtime.record(self.directory, start)
+        for round_number in (2, 3):
+            start = self.event(
+                'T1', 'START', round_number,
+                superseded_start_event_seq=start['seq'],
+                superseded_status='ORPHAN',
+                superseded_reason='The previous worker exited before reporting.',
+            )
+            runtime.record(self.directory, start)
+        runtime.record(self.directory, self.event('T1', 'WORKER_DONE', 3))
+        result = runtime.next_action(self.plan, self.directory)
+        self.assertEqual((result['action'], result['task']), ('RECOVER', 'T1'))
+        self.assertEqual(result['state']['round'], 3)
+        self.assertEqual(result['state']['status'], 'REVIEW_PENDING')
+
+    def test_orphan_reassignment_requires_matching_active_start(self):
+        tasks = runtime.load_tasks(self.plan)
+        start = self.event('T1', 'START')
+        reassignment = self.event(
+            'T1', 'START', 2,
+            superseded_start_event_seq=start['seq'],
+            superseded_status='ORPHAN',
+            superseded_reason='The previous worker exited before reporting.',
+        )
+        for field, value in (
+            ('task', 'T2'),
+            ('superseded_start_event_seq', 99),
+            ('superseded_start_event_seq', True),
+            ('superseded_status', 'PASS'),
+            ('superseded_reason', ' '),
+        ):
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(ValueError, 'Overlapping active tasks'):
+                    runtime.replay(tasks, [start, dict(reassignment, **{field: value})])
+
+    def test_orphan_reassignment_cannot_supersede_pending_review(self):
+        tasks = runtime.load_tasks(self.plan)
+        start = self.event('T1', 'START')
+        completed = self.event('T1', 'WORKER_DONE')
+        reassignment = self.event(
+            'T1', 'START', 2,
+            superseded_start_event_seq=start['seq'],
+            superseded_status='ORPHAN',
+            superseded_reason='The previous worker stopped.',
+        )
+        with self.assertRaisesRegex(ValueError, 'Overlapping active tasks'):
+            runtime.replay(tasks, [start, completed, reassignment])
+
     def test_fail_uses_new_round(self):
         self.complete('T1', 'FAIL')
         result = runtime.next_action(self.plan, self.directory)

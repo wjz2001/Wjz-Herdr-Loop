@@ -4,9 +4,9 @@ description: Execute requested Herdr plan loops from ready plans or one-off form
 ---
 
 Output
-- Routine work is silent in every pane, in every language. Skip intentions, setup/skill recaps, checks, registration, binding, waits, retries, routine validation and handoff narration. Never echo events, JSON or status placeholders to the user.
-- The entry session (then leader) speaks once per material change in concise Simplified Chinese: required decisions/approvals, blockers, changed scope or risk, deferred items, requested status and final results with gaps. Formatter handles its own proposal and choice. If a higher rule requires an update, combine obligations in the shortest useful message.
-- Between agents use compact single-line JSON (goal/context/constraints/output), IDs, enums and paths. No prose summaries. After sending Done, end the turn without a second summary.
+- Every role is silent by default. Skip commentary and final text for routine checks, waits, retries, handoffs and event handling. Never echo raw events or summarize another role's report as an acknowledgment or progress update.
+- The entry session, then leader, speaks briefly in Simplified Chinese for required decisions or approvals, material changes, blockers, deferred items, requested status and final results with gaps. Formatter handles its own proposal, delivery and choice. Other roles report through the protocol. If a higher rule requires an update, combine obligations in the shortest useful message.
+- Between agents send only protocol-required compact single-line JSON (goal/context/constraints/output). Prefer IDs, enums and paths. After sending Done, end the turn silently.
 
 Entry
 - Follow repo rules and current authorization. Historical approvals grant nothing. No automatic git add/commit/deploy/dependency installation. Before Herdr operations check HERDR_ENV=1 separately. Otherwise stop those operations and explain once.
@@ -19,11 +19,19 @@ Read on demand
 - Dispatch role, task, authorization and required paths only. Scope searches to needed fields, lines or changed files. Keep full logs local. Return exit codes, paths and relevant failures to the model. Expand when evidence requires it.
 - Create roles in the project workspace/cwd. Use IDs from creation responses and fresh Codex sessions without resume. Keep leader outside formatter's dedicated tab/window.
 - New run: .herdr-loop/<run-id>/. Name the new leader session and pane leader. Preserve every leader for the lifetime of the workspace, including after completion, blockage, interruption or recovery. Never close, stop, kill, restart or replace a living leader, directly or via its pane, tab, window or workspace. Protect IDs, including when cleaning up children.
-- Leader accesses only plan and governing instructions, maintains dispatch state and manages owned children. Never read business files, reports, diffs or validation logs or perform worker/reviewer work, even during FINAL_AUDIT.
-- Formatter, worker and reviewer are disposable. Each new session handles one assigned task only. Close its session and pane after it delivers its result and stops writing. A fix, re-review, final audit or recovery gets a fresh session.
+- Entry routes the plan or recovery. Formatter converts and hands off one plan. Leader coordinates, records dispatch state and manages owned children. Worker implements one assigned step or fix. Reviewer independently verifies one assignment. Recovery worker checks state and evidence read-only.
+- Troubleshoot and retry within your own role. Never take over another role's work after a failure. Leader uses the plan, governing instructions and dispatch state, with business files, reports, diffs and validation logs reserved for the assigned roles.
+- Formatter, worker, reviewer and recovery worker are disposable. Each new session handles one assignment. Close its session and pane after it delivers its result and stops writing. A fix, re-review, final audit or recovery gets a fresh session.
 - Done means complete durable report and no further sender writes. Only independent valid PASS passes; provisional scheduling != PASS.
 
+Physical-device tests
+- Prepare the approved test artifacts, device checks, observation and input sequence before the first input. Record the current operator and authorized device, app, and steps in the dispatch. Only one operator sends input at a time.
+- For timing-sensitive steps, an explicitly authorized worker runs the inputs serially and records observed state transitions, actual elapsed times, and results against the acceptance criteria. Apply temporary operator handoffs only to the authorized test and hand control back when it ends. Preserve the user's foreground and data constraints throughout.
+
 Loop
+
+If dispatch fails, reconcile the existing session and delivery first. Retry a confirmed undelivered message with the same task, round and message ID. Wait or investigate uncertain delivery. Follow [Leader](references/protocol.md#leader) for recovery and blocking.
+
 1. RUN_NEXT -> leader sends a specific plan step ID to a fresh worker. Worker verifies authorization and dependencies, renames and sends START before editing. Leader records START.
 2. At START pre-register one independent reviewer. Follow [binding and recovery](references/protocol.md#上传失败后的复核接管) for arm → publish → release/wait. Reuse that binding on recovery.
 

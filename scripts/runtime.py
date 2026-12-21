@@ -147,6 +147,7 @@ def invalidate_dependents(tasks, states, task_id):
 
 def replay(tasks, events):
     states = {task['id']: {'status': 'PENDING', 'round': 0} for task in tasks}
+    active_start_seq = None
     for event in events:
         task_id = event['task']
         if task_id not in states:
@@ -160,13 +161,28 @@ def replay(tasks, events):
             state['status'] = 'PENDING'
             continue
         if kind == 'START':
-            if any(item['status'] in {'WORKING', 'REVIEW_PENDING'} for item in states.values()):
+            superseded_seq = event.get('superseded_start_event_seq')
+            superseded_reason = event.get('superseded_reason')
+            replaces_active_start = (
+                state['status'] == 'WORKING'
+                and type(superseded_seq) is int
+                and superseded_seq == active_start_seq
+                and event.get('superseded_status') == 'ORPHAN'
+                and isinstance(superseded_reason, str)
+                and bool(superseded_reason.strip())
+            )
+            if any(
+                item['status'] in {'WORKING', 'REVIEW_PENDING'}
+                and not (item is state and replaces_active_start)
+                for item in states.values()
+            ):
                 raise ValueError('Overlapping active tasks')
             if event['round'] != state['round'] + 1 or state['status'] == 'PASS':
                 raise ValueError(f'Invalid start round: {task_id}')
             if state['status'] == 'TEMPORARY':
                 invalidate_dependents(tasks, states, task_id)
             state.update(status='WORKING', round=event['round'])
+            active_start_seq = event['seq']
         elif event['round'] != state['round']:
             raise ValueError(f'Stale completion: {task_id}')
         elif kind == 'WORKER_DONE':
