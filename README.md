@@ -1,6 +1,6 @@
 # Herdr Loop
 
-Herdr Loop 是一个在 [Herdr](https://github.com/herdrdev/herdr) 中运行的 Codex 技能。它按计划派发任务，由独立会话审查每轮改动，并将报告和状态写入项目目录，供中断后核对和恢复。适合有明确依赖、逐项验收条件或需要多轮修复的项目计划。
+Herdr Loop 是一个在 [Herdr](https://github.com/herdrdev/herdr) 中运行的 Codex 技能。它按计划派发任务，由独立会话审查每轮改动，并定期只读检查任务进展和跨任务问题。报告和状态写入项目目录，供中断后核对和恢复。适合有明确依赖、逐项验收条件或需要多轮修复的项目计划。
 
 ## 准备环境
 
@@ -26,7 +26,7 @@ $herdr-loop 按 plans/execution-plan.json 开始工作
 $herdr-loop 继续上次工作
 ```
 
-只有一条明确的未完成运行时，技能会先核对证据再继续。有多条候选运行时，会请你指定。恢复优先复用仍存活的 leader，实施范围以当前授权为准。
+只有一条明确的未完成运行时，技能会启动新的只读恢复会话，核对证据和未处理的反思。有多条候选运行时，会请你指定。原 leader 仍存活时继续复用它，确认原会话已丢失后才创建恢复用 leader。实施范围以当前授权为准。
 
 ## 计划示例
 
@@ -59,25 +59,30 @@ $herdr-loop 继续上次工作
 
 | 角色 | 职责 |
 | --- | --- |
-| Formatter | 在专用 Herdr 窗口或标签页转换一个计划。选择执行时，在专用容器之外创建 leader，收到对应的 READY 后结束自己的会话。 |
-| Leader | 在工作区内持续驻留。按任务 ID 派工、校验完成消息、追加状态记录、管理本次运行的临时会话。读取范围限于计划和适用规则。 |
-| Worker | 每个新会话只负责一个步骤或一轮修复。核对授权和依赖，记录验证结果，写完报告后发出 Done 并销毁。 |
-| Reviewer | 每个新会话只负责一次审查。直接核对原计划、实际改动、证据，按授权独立验证并给出结论，然后销毁。 |
+| Formatter | 一次性的独立会话。在专用 Herdr 窗口或标签页转换一个计划。选择执行时，在专用容器之外创建 leader，收到对应的 READY 后结束自己的会话。 |
+| Leader | 在工作区内持续驻留。按任务 ID 派工、校验完成消息、追加状态记录、管理本次运行的临时会话。根据计划、适用规则和调度状态协调各角色。 |
+| Worker | 一次性的独立会话。每个新会话只负责一个步骤或一轮修复。核对授权和依赖，记录验证结果，写完报告后发出 Done。 |
+| Reviewer | 一次性的独立会话。每个新会话只负责一次审查。直接核对原计划、实际改动、证据，按授权独立验证并给出结论。 |
+| task-reflector | 一次性的独立只读会话。只检查当前任务的方向是否有误、是否在重复试错、根因是否有证据支持。发现指向前序任务的线索时，报告给 leader。 |
+| global-reflector | 一次性的独立只读会话。同时检查至少两个任务，核对任务间的依赖，识别共性问题，并追查根因是否出在前序任务。 |
 | 恢复 Worker | 用一次性只读会话核对报告、事件、当前文件、代理状态，向 leader 返回可恢复的证据和下一步，然后销毁。 |
 
 1. Leader 派发就绪任务，新 worker 在编辑前发送 START。
-2. Worker 完成业务改动和报告后发送 Done。Leader 校验本轮身份、记录 WORKER_DONE 并确认写入已停止，再销毁 worker 会话和窗格。
-3. 新 reviewer 独立审查并提交报告。Leader 先记录 REVIEW_DONE，再按结论派发下一任务或新一轮修复。修复和复审各自使用全新会话。
+2. 收到 `START` 后，leader 为本轮预先绑定一名独立 reviewer。Worker 完成写入后发布 `WORKER_DONE` 并发送 Done，leader 核验后放行复核。遇到协议规定的本机转发器上传失败时，已绑定的 reviewer 可核对完成事件和报告摘要后接管。未绑定的轮次由 leader 核验 Done 并记录 `WORKER_DONE` 后再派 reviewer。
+3. Reviewer 独立审查并提交报告。Leader 记录 `REVIEW_DONE` 后优先检查到期反思，再按结论派工。每个任务每累计五次有效审查触发一次任务级反思。全局窗口累计至少五次有效审查且覆盖至少两个任务时触发全局反思。两者同时到期时先处理任务级反思。
 4. 正常队列结束后处理剩余临时事项，并重新核对受影响的任务。全部处理完毕后，派发独立的最终验收 `FINAL_AUDIT`。
 5. 最终验收核对需求覆盖、当前文件版本、组合行为。发现缺口时重新进入修复与审查流程。Leader 汇报结论后继续驻留。
 
 | 结论或事件 | 含义 |
 | --- | --- |
+| `DONE` | 本轮报告已持久化，发送方已结束本轮写入。 |
 | `PASS` | 独立审查确认本轮有足够证据通过。 |
-| `FAIL` | 需要下一轮修复。同一问题连续两轮无进展时转为阻塞。 |
+| `FAIL` | 需要下一轮修复。如有到期反思，先处理反思。 |
 | `BLOCKED` | 当前任务缺少实施或验收条件。其他就绪任务仍可推进。 |
 | `TEMPORARY` | 依据本次明确授权，允许指定的直接依赖任务临时调度，临时事项仍需补验。 |
 | `INVALIDATE` | 撤销失效证据，受影响的任务需要重新核对。 |
+| `FINE` | 反思通过，leader 核验并记录后继续调度。 |
+| `STOP` | 反思发现问题，暂停整个运行的常规派工。完成定向处置并通过独立复核后恢复。 |
 
 ## 运行记录与恢复
 
@@ -92,15 +97,15 @@ $herdr-loop 继续上次工作
 ```powershell
 python scripts/runtime.py validate-json plans/execution-plan.json
 python scripts/runtime.py next plans/execution-plan.json .herdr-loop/R1
-python -m unittest discover -s scripts -p test_runtime.py
+python -m unittest discover -s scripts
 ```
 
 - `validate-json` 检查 JSON 语法。步骤识别和实施授权由技能入口处理。
 - `persist` 从标准输入接收 JSON，以 UTF-8 原子写入，默认拒绝覆盖。明确批准覆盖后可使用 `--replace`。
 - `record` 从标准输入接收状态事件并追加文件，拒绝重复事件 ID。
-- `next` 根据任务和事件计算下一步。`--decision` 从标准输入接收拟议事件以预演调度，`--deferred` 选择待处理的临时事项。
+- `next` 根据任务和事件计算下一步。`--decision` 从标准输入接收拟议事件以预演调度，`--deferred` 选择待处理的临时事项，`--reflection-fix <task>` 选择已记录 `STOP` 涉及且依赖就绪的定向修复任务。
 
-辅助程序只处理文件和调度判断。Herdr 会话由对应角色管理。实际实施遵守项目规则与本次授权。技能默认不执行 `git add`、提交、部署、依赖安装。
+`review_dispatch.py` 提供 `arm`、`publish`、`release`、`wait`，分别用于绑定复核会话、发布完成事件、放行复核和等待交接。具体调用条件见 [复核接管协议](references/protocol.md#上传失败后的复核接管)。Herdr 会话由对应角色管理。实际实施遵守项目规则与本次授权。技能默认不执行 `git add`、提交、部署、依赖安装。
 
 ## 常见问题
 
@@ -113,7 +118,8 @@ python -m unittest discover -s scripts -p test_runtime.py
 - [SKILL.md](SKILL.md) 定义技能入口和执行规则。
 - [角色协议](references/protocol.md) 说明报文、交接、审查与恢复。
 - [辅助程序说明](references/helper.md) 说明命令、事件和调用权限。
-- [调度脚本](scripts/runtime.py) 与 [单元测试](scripts/test_runtime.py) 实现并验证状态计算。
+- [调度脚本](scripts/runtime.py) 与 [调度测试](scripts/test_runtime.py) 实现并验证状态计算。
+- [复核交接脚本](scripts/review_dispatch.py) 与 [复核交接测试](scripts/test_review_dispatch.py) 实现并验证绑定、放行与接管。
 - [Codex 界面配置](agents/openai.yaml) 定义技能展示名称、简介和默认提示。
 
 更新技能行为时，请同步核对入口说明、角色协议、README 中的示例。修改调度脚本后可运行上面的单元测试。
