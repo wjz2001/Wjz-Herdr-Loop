@@ -75,14 +75,35 @@ def current(directory, task, number):
     return active_checkpoint(runtime.load_events(directory), task, number)
 
 
-def active_checkpoint(events, task, number):
+def latest(directory, task, number):
+    events = [
+        event for event in runtime.load_events(directory)
+        if event['task'] == task
+        and event['event'] not in {'USER_WAIT_UPDATE', 'REFLECTION_DONE'}
+    ]
     if not events:
         raise ValueError('Run has no checkpoint')
-    e = events[-1]
-    if (e['task'], e['round'], e['event']) not in (
-            (task, number, 'START'), (task, number, 'WORKER_DONE')):
+    event = events[-1]
+    if event['round'] == number:
+        return event
+    for previous in reversed(events):
+        if previous['round'] == number and previous['event'] in {'WAITING_USER', 'WORKER_BLOCKED'}:
+            return previous
+    raise ValueError('Checkpoint moved')
+
+
+def active_checkpoint(events, task, number):
+    task_events = [
+        event for event in events
+        if event['task'] == task and event['event'] not in {'USER_WAIT_UPDATE', 'REFLECTION_DONE'}
+    ]
+    if not task_events:
+        raise ValueError('Run has no checkpoint')
+    event = task_events[-1]
+    if (event['round'], event['event']) not in (
+            (number, 'START'), (number, 'WORKER_DONE')):
         raise ValueError('Checkpoint moved or review already finished')
-    return e
+    return event
 
 
 def identity():
@@ -104,7 +125,8 @@ def arm(directory, task, number, leader_path, receiver_pane, receiver_session):
             or not receiver_pane or not receiver_session):
         raise ValueError('Leader or reviewer identity mismatch')
     events = runtime.load_events(directory)
-    active_checkpoint(events, task, number)
+    if active_checkpoint(events, task, number)['event'] != 'START':
+        raise ValueError('Bind the reviewer before worker publication')
     starts = [e for e in events if e['event'] == 'START'
               and (e['task'], e['round']) == (task, number)]
     if len(starts) != 1:
@@ -120,27 +142,42 @@ def arm(directory, task, number, leader_path, receiver_pane, receiver_session):
 def publish(directory, task, number, payload):
     slot = location(directory, task, number)
     binding = runtime.read_json(slot / 'binding.json')
-    if payload.get('event') != 'WORKER_DONE' or (payload['task'], payload['round']) != (task, number):
-        raise ValueError('Worker completion identity mismatch')
     if identity() != [payload.get('pane'), payload.get('session_id')]:
         raise ValueError('Worker identity mismatch')
+    return publish_result(directory, task, number, slot, binding, payload)
+
+
+def recover(directory, task, number):
+    slot = location(directory, task, number)
+    binding = runtime.read_json(slot / 'binding.json')
+    if binding['leader'] != identity():
+        raise ValueError('Leader identity mismatch')
+    payload = runtime.read_json(slot / 'completion.json')
+    result = publish_result(directory, task, number, slot, binding, payload)
+    return dict(result, event=payload['event'], event_id=payload['event_id'],
+                report_sha256=payload['report_sha256'])
+
+
+def publish_result(directory, task, number, slot, binding, payload):
     runtime.validate_event(payload)
+    if payload['event'] not in runtime.WORKER_RESULTS or (payload['task'], payload['round']) != (task, number):
+        raise ValueError('Worker result identity mismatch')
     if payload['run'] != directory.name:
         raise ValueError('Run identity mismatch')
-    event = current(directory, task, number)
-    if event['event'] == 'WORKER_DONE':
-        if event != payload:
+    event = latest(directory, task, number)
+    if event != payload:
+        if event['event'] != 'START':
             raise ValueError('Conflicting completion')
-    else:
-        if (event.get('pane'), event.get('session_id')) != tuple(identity()) or payload['seq'] != event['seq'] + 1:
+        if (event.get('pane'), event.get('session_id')) != (payload.get('pane'), payload.get('session_id')):
             raise ValueError('Worker does not own the active round')
+        if payload['seq'] != event['seq'] + 1:
+            raise ValueError('Worker result does not use the reserved sequence')
         verify_report(directory, binding, payload)
-        # Reserve one immutable value even for concurrent calls with different event ids.
         immutable(slot / 'completion.json', payload)
         try:
             runtime.record(directory, payload)
         except FileExistsError:
-            if current(directory, task, number) != payload:
+            if latest(directory, task, number) != payload:
                 raise
     return {'status': 'published', 'seq': payload['seq']}
 
@@ -156,7 +193,7 @@ def verify_report(directory, binding, event):
     return digest
 
 
-def release(directory, task, number):
+def release(directory, task, number, event_id, report_sha256):
     slot = location(directory, task, number)
     binding = runtime.read_json(slot / 'binding.json')
     if binding['leader'] != identity():
@@ -164,8 +201,23 @@ def release(directory, task, number):
     e = current(directory, task, number)
     if e['event'] != 'WORKER_DONE':
         raise ValueError('Worker completion pending')
-    immutable(slot / 'release.json', {'event_id': e['event_id'], 'seq': e['seq']})
+    if (event_id, report_sha256) != (e['event_id'], e['report_sha256']):
+        raise ValueError('DONE does not match the published event and digest')
+    immutable(slot / 'release.json', {'event_id': event_id, 'seq': e['seq']})
     return {'status': 'released'}
+
+
+def cancel(directory, task, number):
+    slot = location(directory, task, number)
+    binding = runtime.read_json(slot / 'binding.json')
+    if binding['leader'] != identity():
+        raise ValueError('Leader identity mismatch')
+    event = latest(directory, task, number)
+    if event['event'] not in {'WAITING_USER', 'WORKER_BLOCKED'}:
+        raise ValueError('Round has no incomplete worker result')
+    ticket = {'event_id': event['event_id'], 'seq': event['seq']}
+    immutable(slot / 'cancel.json', ticket)
+    return {'status': 'cancelled'}
 
 
 def event_versions(directory):
@@ -185,13 +237,20 @@ def receive(directory, task, number, seconds):
         raise ValueError('Leader rollout changed')
     end = time.monotonic() + min(55, max(0, seconds))
     release_path = slot / 'release.json'
+    cancel_path = slot / 'cancel.json'
     inbox_path = slot / 'inbox.json'
     previous_versions = None
     while True:
         versions = event_versions(directory)
         if versions != previous_versions:
-            event = current(directory, task, number)
+            event = latest(directory, task, number)
             previous_versions = versions
+        if cancel_path.exists():
+            return {'status': 'cancelled', 'event_id': event['event_id']}
+        if event['event'] in {'WAITING_USER', 'WORKER_BLOCKED'}:
+            return {'status': event['event'].lower(), 'event_id': event['event_id']}
+        if event['event'] not in {'START', 'WORKER_DONE'}:
+            raise ValueError('Checkpoint moved or review already finished')
         if event['event'] == 'WORKER_DONE':
             checkpoint = {'event_id': event['event_id'], 'seq': event['seq']}
             released = release_path.exists() and runtime.read_json(release_path) == checkpoint
@@ -214,7 +273,7 @@ def receive(directory, task, number, seconds):
 def main():
     parser = argparse.ArgumentParser()
     subs = parser.add_subparsers(dest='operation', required=True)
-    for name in ('arm', 'publish', 'release', 'wait'):
+    for name in ('arm', 'publish', 'recover', 'release', 'cancel', 'wait'):
         sub = subs.add_parser(name)
         sub.add_argument('directory', type=Path)
         sub.add_argument('task')
@@ -223,6 +282,9 @@ def main():
             sub.add_argument('rollout', type=Path)
             sub.add_argument('reviewer_pane')
             sub.add_argument('reviewer_session')
+        if name == 'release':
+            sub.add_argument('event_id')
+            sub.add_argument('report_sha256')
         if name == 'wait':
             sub.add_argument('--seconds', type=int, default=55)
     args = parser.parse_args()
@@ -232,8 +294,12 @@ def main():
             result = arm(*scope, args.rollout, args.reviewer_pane, args.reviewer_session)
         elif args.operation == 'publish':
             result = publish(*scope, runtime.stdin_json())
+        elif args.operation == 'recover':
+            result = recover(*scope)
         elif args.operation == 'release':
-            result = release(*scope)
+            result = release(*scope, args.event_id, args.report_sha256)
+        elif args.operation == 'cancel':
+            result = cancel(*scope)
         else:
             result = receive(*scope, args.seconds)
     except (OSError, ValueError, KeyError, TypeError) as exc:

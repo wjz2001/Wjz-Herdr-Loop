@@ -22,7 +22,7 @@ class DispatchTests(unittest.TestCase):
         runtime.record(self.run_dir, start)
         self.report = self.run_dir / 'worker.json'
         self.report.write_bytes(b'test')
-        self.done = dict(start, event_id='w', event='WORKER_DONE', seq=2, report='R1/worker.json',
+        self.done = dict(start, event_id='w', event='WORKER_DONE', seq=2, report='R1/worker.json', ready_for_review=True,
                          report_sha256=rd.hashlib.sha256(b'test').hexdigest())
         env = patch.dict(os.environ, {'HERDR_ENV':'1', 'HERDR_PANE_ID':'p1', 'CODEX_THREAD_ID':'leader'})
         env.start(); self.addCleanup(env.stop)
@@ -46,6 +46,9 @@ class DispatchTests(unittest.TestCase):
     def wait(self):
         return rd.receive(*self.args,0)['status']
 
+    def release(self):
+        return rd.release(*self.args, self.done['event_id'], self.done['report_sha256'])
+
     def test_idle_wait_reads_unchanged_ledger_once(self):
         with self.role('p3', 'reviewer'), patch.object(rd.time, 'sleep') as pause, \
                 patch.object(rd.time, 'monotonic', side_effect=[0, 0, 2, 4]), \
@@ -58,7 +61,7 @@ class DispatchTests(unittest.TestCase):
         def finish_work(delay):
             self.publish()
             with self.role('p1', 'leader'):
-                rd.release(*self.args)
+                self.release()
 
         with self.role('p3', 'reviewer'), patch.object(rd.time, 'sleep', side_effect=finish_work) as pause:
             result = rd.receive(*self.args, 4)
@@ -68,7 +71,7 @@ class DispatchTests(unittest.TestCase):
 
     def test_checkpoint_is_reloaded_after_digest_check(self):
         self.publish()
-        rd.release(*self.args)
+        self.release()
         verify = rd.verify_report
 
         def move_checkpoint(directory, binding, event):
@@ -84,8 +87,10 @@ class DispatchTests(unittest.TestCase):
     def test_normal_release_ack_loss_and_competing_delivery(self):
         self.publish()
         with self.role('p3','reviewer'): self.assertEqual(self.wait(),'waiting')
-        rd.release(*self.args)
-        rd.release(*self.args)
+        with self.assertRaisesRegex(ValueError, 'DONE does not match'):
+            rd.release(*self.args, 'late-event', self.done['report_sha256'])
+        self.release()
+        self.release()
         with self.role('p3','reviewer'):
             with concurrent.futures.ThreadPoolExecutor(2) as pool:
                 self.assertCountEqual([x.result() for x in [pool.submit(self.wait),pool.submit(self.wait)]],['accepted','already_accepted'])
@@ -94,7 +99,7 @@ class DispatchTests(unittest.TestCase):
         self.latest()
         self.publish()
         with self.role('p3','reviewer'): self.assertEqual(self.wait(),'accepted')
-        rd.release(*self.args)
+        self.release()
         with self.role('p3','reviewer'): self.assertEqual(self.wait(),'already_accepted')
         with self.role('p4','other'), self.assertRaises(ValueError): self.wait()
 
@@ -119,6 +124,45 @@ class DispatchTests(unittest.TestCase):
     def test_conflicting_registration_and_publisher(self):
         with self.assertRaisesRegex(ValueError,'Conflicting'): rd.arm(*self.args,self.rollout,'p4','different')
         with self.assertRaisesRegex(ValueError,'identity'): rd.publish(*self.args,self.done)
+
+    def test_waiting_user_stops_reviewer_and_leader_can_cancel(self):
+        waiting = dict(self.done, event_id='u', event='WAITING_USER', seq=2,
+                       reason_key='scope', reason='Missing user approval', restore_condition='User chooses a scope')
+        with self.role('p2', 'worker'):
+            rd.publish(*self.args, waiting)
+            with self.assertRaisesRegex(ValueError, 'Conflicting completion'):
+                rd.publish(*self.args, self.done)
+        runtime.record(self.run_dir, dict(run='R1', task='T2', round=1, event_id='other', event='START', seq=3))
+        with self.role('p3', 'reviewer'):
+            result = rd.receive(*self.args, 0)
+        self.assertEqual(result['status'], 'waiting_user')
+        with self.role('p1', 'leader'):
+            self.assertEqual(rd.cancel(*self.args), {'status': 'cancelled'})
+        with self.role('p3', 'reviewer'):
+            self.assertEqual(rd.receive(*self.args, 0)['status'], 'cancelled')
+
+    def test_reviewer_exits_after_waiting_round_has_already_resumed(self):
+        waiting = dict(self.done, event_id='u', event='WAITING_USER',
+                       reason_key='scope', reason='Need confirmation', restore_condition='User confirms')
+        with self.role('p2', 'worker'):
+            rd.publish(*self.args, waiting)
+        runtime.record(self.run_dir, dict(waiting, event_id='resume', seq=3, event='USER_WAIT_UPDATE',
+                                         wait_event_id='u', action='RESUME', user_decision='Scope confirmed'))
+        runtime.record(self.run_dir, dict(waiting, event_id='restart', seq=4, event='START', round=2,
+                                         user_decision='Scope confirmed'))
+        with self.role('p3', 'reviewer'):
+            self.assertEqual(self.wait(), 'waiting_user')
+
+    def test_recovers_interrupted_publication_without_exposing_report(self):
+        with self.role('p2', 'worker'), patch.object(runtime, 'record', side_effect=OSError('interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                rd.publish(*self.args, self.done)
+        result = rd.recover(*self.args)
+        self.assertEqual((result['event'], result['event_id']), ('WORKER_DONE', self.done['event_id']))
+        self.assertNotIn('report', result)
+        self.release()
+        with self.role('p3', 'reviewer'):
+            self.assertEqual(self.wait(), 'accepted')
 
 
 if __name__ == '__main__':

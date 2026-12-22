@@ -6,9 +6,13 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 
-EVENTS = {'START', 'WORKER_DONE', 'REVIEW_DONE', 'INVALIDATE', 'REFLECTION_DONE'}
+WORKER_RESULTS = {'WORKER_DONE', 'WAITING_USER', 'WORKER_BLOCKED'}
+EVENTS = WORKER_RESULTS | {'START', 'REVIEW_DONE', 'INVALIDATE', 'REFLECTION_DONE', 'USER_WAIT_UPDATE'}
+WAIT_STATES = {'WAITING_USER', 'SUSPENDED'}
+USER_WAIT_SECONDS = 15 * 60
 VERDICTS = {'PASS', 'FAIL', 'BLOCKED', 'TEMPORARY'}
 REFLECTION_INTERVAL = 5
 
@@ -63,9 +67,31 @@ def validate_event(event):
             raise ValueError(f'Invalid event field: {field}')
     if event.get('event') not in EVENTS:
         raise ValueError('Unknown event type')
-    if event['event'] in {'WORKER_DONE', 'REVIEW_DONE'}:
+    if event['event'] in WORKER_RESULTS | {'REVIEW_DONE'}:
         if not isinstance(event.get('report'), str) or not event['report'].strip():
             raise ValueError('Completion requires report path')
+    if event['event'] == 'WORKER_DONE':
+        if event.get('ready_for_review') is not True:
+            raise ValueError('WORKER_DONE requires ready_for_review')
+        digest = event.get('report_sha256')
+        if not isinstance(digest, str) or len(digest) != 64 or any(char not in '0123456789abcdef' for char in digest):
+            raise ValueError('WORKER_DONE requires report_sha256')
+    if event['event'] == 'WAITING_USER':
+        for field in ('reason_key', 'reason', 'restore_condition'):
+            if not isinstance(event.get(field), str) or not event[field].strip():
+                raise ValueError(f'Waiting user requires {field}')
+    if event['event'] == 'USER_WAIT_UPDATE':
+        action = event.get('action')
+        if action not in {'ASK', 'SUSPEND', 'RESUME', 'CANCEL'}:
+            raise ValueError('Unknown user wait action')
+        if not isinstance(event.get('wait_event_id'), str) or not event['wait_event_id'].strip():
+            raise ValueError('User wait update requires wait_event_id')
+        if action == 'ASK' and (type(event.get('asked_at')) is not int or event['asked_at'] <= 0):
+            raise ValueError('User question requires asked_at (Unix seconds)')
+        if action == 'RESUME':
+            decision = event.get('user_decision')
+            if not isinstance(decision, str) or not decision.strip():
+                raise ValueError('Resuming waiting task requires user_decision')
     if event['event'] == 'REVIEW_DONE':
         if event.get('verdict') not in VERDICTS:
             raise ValueError('Unknown verdict')
@@ -109,7 +135,8 @@ def load_tasks(plan):
     tasks = []
     for entry in plan['tasks']:
         if isinstance(entry, list) and len(entry) == 4:
-            task = {'id': entry[0], 'deps': entry[1], 'kind': 'implementation'}
+            task_id, deps, op, check = entry
+            task = dict(id=task_id, deps=deps, kind='implementation', op=op, check=check)
         elif isinstance(entry, dict):
             task = dict(entry)
             task.setdefault('deps', [])
@@ -163,6 +190,7 @@ def invalidate_dependents(tasks, states, task_id):
 def replay(tasks, events):
     states = {task['id']: {'status': 'PENDING', 'round': 0} for task in tasks}
     active_start_seq = None
+    questions = {}
     for event in events:
         task_id = event['task']
         kind = event['event']
@@ -196,9 +224,13 @@ def replay(tasks, events):
                 raise ValueError('Overlapping active tasks')
             if event['round'] != state['round'] + 1 or state['status'] == 'PASS':
                 raise ValueError(f'Invalid start round: {task_id}')
+            if state['status'] in WAIT_STATES | {'CANCELLED'}:
+                raise ValueError('Waiting or cancelled task cannot start without a resume update')
+            if 'user_decision' in state and event.get('user_decision') != state['user_decision']:
+                raise ValueError('START requires the recorded user_decision')
             if state['status'] == 'TEMPORARY':
                 invalidate_dependents(tasks, states, task_id)
-            state.update(status='WORKING', round=event['round'])
+            states[task_id] = {'status': 'WORKING', 'round': event['round']}
             active_start_seq = event['seq']
         elif event['round'] != state['round']:
             raise ValueError(f'Stale completion: {task_id}')
@@ -206,6 +238,38 @@ def replay(tasks, events):
             if state['status'] != 'WORKING':
                 raise ValueError(f'Unexpected worker completion: {task_id}')
             state.update(status='REVIEW_PENDING', worker_report=event['report'])
+        elif kind in {'WAITING_USER', 'WORKER_BLOCKED'}:
+            if state['status'] != 'WORKING':
+                raise ValueError(f'Unexpected worker result: {task_id}')
+            if kind == 'WORKER_BLOCKED':
+                state.update(status='BLOCKED', worker_report=event['report'])
+                continue
+            reason_key = event['reason_key']
+            state.update(
+                status='WAITING_USER',
+                wait_event_id=event['event_id'],
+                reason_key=reason_key,
+                waiting_report=event['report'],
+                waiting_reason=event['reason'],
+                restore_condition=event['restore_condition'],
+                asked_at=questions.get((task_id, reason_key)),
+            )
+        elif kind == 'USER_WAIT_UPDATE':
+            action = event['action']
+            pending_resume = state['status'] == 'PENDING' and 'user_decision' in state
+            if (event['wait_event_id'] != state.get('wait_event_id')
+                    or not (state['status'] in WAIT_STATES or pending_resume)):
+                raise ValueError(f'Unexpected user wait update: {task_id}')
+            if action == 'ASK':
+                if state['status'] != 'WAITING_USER' or state['asked_at'] is not None:
+                    raise ValueError(f'User question already recorded or closed: {task_id}')
+                state['asked_at'] = event['asked_at']
+                questions[task_id, state['reason_key']] = event['asked_at']
+            elif action == 'RESUME':
+                state.update(status='PENDING', user_decision=event['user_decision'])
+            else:
+                state['status'] = 'SUSPENDED' if action == 'SUSPEND' else 'CANCELLED'
+                state.pop('user_decision', None)
         else:
             if state['status'] != 'REVIEW_PENDING':
                 raise ValueError(f'Review without worker completion: {task_id}')
@@ -264,20 +328,43 @@ def reflection_due(events):
     return checkpoint
 
 
+def waiting_users(states):
+    updates = []
+    now = time.time()
+    for task_id, state in states.items():
+        if state['status'] != 'WAITING_USER':
+            continue
+        item = dict(task=task_id, round=state['round'], wait_event_id=state['wait_event_id'])
+        if state['asked_at'] is None:
+            updates.append(dict(item, action='ASK', reason_key=state['reason_key'],
+                                reason=state['waiting_reason'], restore_condition=state['restore_condition']))
+        elif now >= state['asked_at'] + USER_WAIT_SECONDS:
+            updates.append(dict(item, action='SUSPEND'))
+    return updates
+
+
+def add_waiting_users(result, waiting):
+    return dict(result, waiting_users=waiting) if waiting else result
+
+
 def next_action(plan, directory, decision=None, deferred=False, reflection_fix=None):
     tasks = load_tasks(plan)
     events = load_events(directory, decision)
     states = replay(tasks, events)
     result = {'max_seq': max((event['seq'] for event in events), default=0)}
+    waiting = waiting_users(states)
     reflection = reflection_due(events)
     for task_id, state in states.items():
         if state['status'] in {'WORKING', 'REVIEW_PENDING'}:
-            return dict(result, action='RECOVER', task=task_id, state=state)
+            return add_waiting_users(
+                dict(result, action='RECOVER', task=task_id,
+                     state={field: state[field] for field in ('status', 'round')}), waiting
+            )
     if reflection is not None:
         stopped = reflection.get('stop')
         action = 'REFLECTION_BLOCKED' if stopped else 'REFLECT'
         if reflection_fix is None or stopped is None or reflection_fix not in stopped['affected_tasks']:
-            return dict(result, action=action, reflection=reflection)
+            return add_waiting_users(dict(result, action=action, reflection=reflection), waiting)
     elif reflection_fix is not None:
         return dict(result, action='BLOCKED', error='No reflection stop for this fix')
     temporary = [task['id'] for task in tasks if states[task['id']]['status'] == 'TEMPORARY']
@@ -289,7 +376,7 @@ def next_action(plan, directory, decision=None, deferred=False, reflection_fix=N
     if reflection_fix is not None:
         candidates = [task for task in candidates if task['id'] == reflection_fix]
     for task in candidates:
-        if task.get('enabled', True) is False or states[task['id']]['status'] == 'BLOCKED':
+        if task.get('enabled', True) is False or states[task['id']]['status'] in WAIT_STATES | {'BLOCKED', 'CANCELLED'}:
             continue
         satisfied = all(
             states[dep]['status'] == 'PASS' or (
@@ -299,14 +386,75 @@ def next_action(plan, directory, decision=None, deferred=False, reflection_fix=N
             for dep in task['deps']
         )
         if satisfied:
-            return dict(result, action='NEXT', task=task['id'], round=states[task['id']]['round'] + 1)
+            return add_waiting_users(
+                dict(result, action='NEXT', task=task['id'], round=states[task['id']]['round'] + 1),
+                waiting,
+            )
     if reflection is not None:
-        return dict(result, action='REFLECTION_BLOCKED', reflection=reflection)
+        return add_waiting_users(dict(result, action='REFLECTION_BLOCKED', reflection=reflection), waiting)
+    for status in ('WAITING_USER', 'SUSPENDED'):
+        matching = {task['id']: states[task['id']] for task in unresolved if states[task['id']]['status'] == status}
+        if matching:
+            task_id = next(iter(matching))
+            idle = dict(result, action=status, task=task_id, round=matching[task_id]['round'])
+            deadlines = [state['asked_at'] + USER_WAIT_SECONDS for state in matching.values()
+                         if state['asked_at'] is not None]
+            if status == 'WAITING_USER' and deadlines:
+                idle['suspend_at'] = min(deadlines)
+            return add_waiting_users(idle, waiting)
     if unresolved:
         return dict(result, action='BLOCKED', tasks=[task['id'] for task in unresolved], temporary=temporary)
     if temporary:
         return dict(result, action='BLOCKED' if deferred else 'DEFERRED', tasks=temporary)
     return dict(result, action='FINAL_AUDIT')
+
+
+def manifest_location(directory, task_id=None):
+    name = 'run.json' if task_id is None else (
+        f'task-{hashlib.sha256(task_id.encode("utf-8")).hexdigest()}.json'
+    )
+    return Path(directory) / 'manifests' / name
+
+
+def manifest(plan_path, directory, task_id=None):
+    plan_path = Path(plan_path).resolve()
+    plan_bytes = plan_path.read_bytes()
+    plan = json.loads(plan_bytes.decode('utf-8-sig'), parse_constant=reject_constant)
+    events = load_events(directory)
+    target = manifest_location(directory, task_id).resolve()
+    result = {
+        'run': Path(directory).name,
+        'plan': str(plan_path),
+        'plan_sha256': hashlib.sha256(plan_bytes).hexdigest(),
+        'max_seq': max((event['seq'] for event in events), default=0),
+        'manifest_path': str(target),
+    }
+    if target.exists():
+        cached = read_json(target)
+        if all(cached.get(field) == value for field, value in result.items()):
+            return result
+    tasks = load_tasks(plan)
+    states = replay(tasks, events)
+    metadata = result.copy()
+    if task_id is None:
+        result['tasks'] = [
+            {'id': task['id'], 'status': states[task['id']]['status'], 'round': states[task['id']]['round']}
+            for task in tasks
+        ]
+    else:
+        task = next((item for item in tasks if item['id'] == task_id), None)
+        if task is None:
+            raise ValueError(f'Unknown task: {task_id}')
+        task_fields = ('id', 'goal', 'deps', 'kind', 'source_refs', 'requirement_ids', 'write_scope', 'acceptance', 'op', 'check')
+        result['task'] = {field: task[field] for field in task_fields if field in task}
+        state = states[task_id]
+        result['state'] = {
+            field: state[field]
+            for field in ('status', 'round', 'review_report', 'waiting_report', 'user_decision')
+            if field in state
+        }
+    persist(target, result, replace=True)
+    return metadata
 
 
 def main():
@@ -325,6 +473,10 @@ def main():
     next_parser.add_argument('--decision', action='store_true')
     next_parser.add_argument('--deferred', action='store_true')
     next_parser.add_argument('--reflection-fix', metavar='TASK')
+    manifest_parser = commands.add_parser('manifest')
+    manifest_parser.add_argument('plan')
+    manifest_parser.add_argument('directory')
+    manifest_parser.add_argument('--task')
     args = parser.parse_args()
     try:
         if args.command == 'validate-json':
@@ -335,6 +487,8 @@ def main():
             result = {'persisted': args.path}
         elif args.command == 'record':
             result = record(args.directory, stdin_json())
+        elif args.command == 'manifest':
+            result = manifest(args.plan, args.directory, args.task)
         else:
             result = next_action(
                 read_json(args.plan), args.directory, stdin_json() if args.decision else None,
